@@ -586,6 +586,10 @@ with `data: null`; it gets the same review, receipts and removal as published co
 [Native plugins](#native-plugins-plugin-steps)); every other step kind is refused (`step-unknown`) before any effect. The
 format is not marked ready.
 
+Pass the Catalog content and tool profile documents that produced the plan. Core accepts Catalog content
+0.1.0 and 0.2.0, including the optional framework category in 0.2.0. Category is descriptive and does not
+change Core's source and file checks or organization policy admission.
+
 ```js
 import { prepare, apply, list, prepareRemoval } from '@aihq/core';
 

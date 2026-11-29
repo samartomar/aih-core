@@ -64,8 +64,12 @@
     },
     "content": {
       "type": "object", "required": ["schema", "framework", "sources", "items"],
+      "if": { "properties": { "schema": { "const": "urn:aihq:catalog:content:0.2.0" } } },
+      "then": { "properties": { "framework": { "type": "object", "properties": {
+        "category": { "enum": ["workflow-framework", "guidance", "domain-skills", "ai-setup"] }
+      } } } },
       "properties": {
-        "schema": { "const": "urn:aihq:catalog:content:0.1.0" },
+        "schema": { "enum": ["urn:aihq:catalog:content:0.1.0", "urn:aihq:catalog:content:0.2.0"] },
         "framework": { "type": "object", "required": ["id"], "properties": { "id": { "$ref": "#/$defs/id" } } },
         "sources": { "type": "array", "items": { "type": "object", "required": ["id"], "properties": { "id": { "$ref": "#/$defs/id" },
           "notices": { "type": "array", "items": { "type": "object", "required": ["sourcePath", "sha256"],

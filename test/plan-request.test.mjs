@@ -83,6 +83,40 @@ const ID = 'local-my-skills.skill.notes';
 const nothingWritten = (target, before) => assert.deepEqual(snapshot(target), before, 'no target effect before a refusal');
 const pick = run => [run.completion, run.code, run.changed];
 
+test('categorized Catalog content prepares without changing its file and source checks', async () => {
+  const target = project();
+  const before = snapshot(target);
+  const request = ownRequest(target, SKILLS);
+  const [content] = request.contents;
+  content.schema = 'urn:aihq:catalog:content:0.2.0';
+  content.framework.category = 'workflow-framework';
+
+  const prepared = await prepare(request);
+  assert.equal(prepared.status, 'ready', JSON.stringify(prepared));
+  assert.ok(prepared.review.steps.some(step => step.path === '.claude/skills/notes/SKILL.md'));
+  assert.ok(prepared.review.steps.some(step => step.path === '.agents/skills/notes/SKILL.md'));
+  const [file] = request.files;
+  const mismatched = await prepare({ ...request, files: [{ ...file, bytes: Buffer.from('wrong content') }, ...request.files.slice(1)] });
+  assert.deepEqual([mismatched.status, mismatched.code], ['refused', 'source-mismatch']);
+
+  content.items[0].files[0].sha256 = 'malformed';
+  const malformed = await prepare(request);
+  assert.equal(malformed.status, 'invalid');
+  assert.ok(malformed.problems.some(problem => problem.path === '/contents/0/items/0/files/0/sha256'));
+  content.items[0].files[0].sha256 = file.sha256;
+  content.framework.category = 'unknown-category';
+  const category = await prepare(request);
+  assert.equal(category.status, 'invalid');
+  assert.ok(category.problems.some(problem => problem.path === '/contents/0/framework/category'));
+  content.framework.category = 'workflow-framework';
+
+  content.schema = 'urn:aihq:catalog:content:0.3.0';
+  const unsupported = await prepare(request);
+  assert.equal(unsupported.status, 'invalid');
+  assert.ok(unsupported.problems.some(problem => problem.path === '/contents/0/schema'));
+  nothingWritten(target, before);
+});
+
 test('a request is refused or invalid before any target effect, naming the cause and the step', async () => {
   const target = project();
   const before = snapshot(target);
