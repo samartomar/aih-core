@@ -17,7 +17,7 @@ import { recipeFormatsForPolicy } from './internal/recipe-formats.js';
 import { dependencyOrder, inputAccepts } from './internal/policy-validation.js';
 import { directoryIdentity, directoryMap, directoryRecords, directoryParents, removeCreatedDirectories, type CreatedDirectories } from './internal/created-directories.js';
 import { canonicalTarget, fileTransaction, pathPins, pinsMatch, portableSegment, projectRoot, userHomeRoot, sha256, validSegment, type PathPin } from './internal/host-files.js';
-import { admitWrittenOwnership, contentTransaction, isContentRoot, ownershipDigest, ownershipInventory, lockTarget, waitLockTarget, ownershipPath, protectState, stateWritten, writeStateFile, readOwnership, validateOwnership, stageOwnership, sealOwnership, ownershipText, OWNERSHIP_RECORD_BYTES, stateFiles, stateRoot, writeHistory, type AdmittedImage, type AdmittedReceipts, type Ownership, type Owner } from './internal/state.js';
+import { admitWrittenOwnership, contentTransaction, isContentRoot, ownershipDigest, ownershipInventory, lockTarget, waitLockTarget, ownershipPath, protectState, stateWritten, writeStateFile, readOwnership, validateOwnership, stageOwnership, sealOwnership, ownershipText, OWNERSHIP_RECORD_BYTES, stateFiles, stateRoot, writeHistory, finishStagedWrites, type AdmittedImage, type AdmittedReceipts, type Ownership, type Owner } from './internal/state.js';
 import { captureRecipeReference, captureInlineMaterials, createMaterialCaptureBudget, MaterialCaptureError,
   type MaterialCaptureBudget } from './internal/material.js';
 import { gitProvenance } from './internal/material-descriptors.js';
@@ -524,6 +524,10 @@ export async function prepare(request: PolicyRequest, controls: HostControls = {
           (typeof item.observedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.observedSha256))) throw new Error('resolution-invalid');
     }
     project = projectRoot(request.target.project);
+    // A run stopped between publishing a new file and removing its staged name is finished before anything reads the targets.
+    const finished = new Set<string>([project]);
+    try { finished.add(userHomeRoot()); } catch { /* refused where the home is needed */ }
+    finishStagedWrites([...finished]);
     const privateInputs = clone(controls.privateInputs ?? {});
     for (const [selectionId, values] of Object.entries(privateInputs)) {
       const selection = policy.selections.find(item => item.id === selectionId);
@@ -653,6 +657,7 @@ export async function prepare(request: PolicyRequest, controls: HostControls = {
           if (extension?.plans?.has(selection.id)) { root = selection.scope === 'project' ? project : userHomeRoot(); programClaim = true; }
         } else {
           const target = resolvePath(op.target, op.scope, bound, project, selectionKey);
+          if (!finished.has(target.root)) { finished.add(target.root); finishStagedWrites([target.root]); }
           root = target.root; path = target.path; pins = pathPins(target.absolute); ownerKey = path;
           const key = `${root}:${process.platform === 'win32' ? path.toLowerCase() : path}`; overlayKey = key;
           const overlay = overlays.get(key);
@@ -1154,6 +1159,7 @@ export async function prepare(request: PolicyRequest, controls: HostControls = {
     const inventory = inventoriesNeeded ? ownershipInventory() : undefined;
     let foreignUnverifiable = inventory?.unverifiable ?? false;
     for (const root of inventory?.targets ?? []) if (!ownership.has(root)) {
+      if (!finished.has(root)) { finished.add(root); finishStagedWrites([root]); }
       try { ownership.set(root, readOwnership(root)); }
       catch { foreignUnverifiable = true; }
     }

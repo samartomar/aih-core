@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A run stopped while publishing a new file no longer blocks that install.** Core publishes a new file by linking its
+  staged file to the final name and then removing the staged name. A run ended between the two left the file with two
+  names, and every later Prepare or removal of that place stopped with `unsafe-path` until the person removed the
+  staged name. Prepare, removal and update preparation now remove it first, when the receipt holds that file as a
+  pending write with the staged file's identity and the file has exactly those two names, both in the same real folder.
+  Any other second name is still refused. The receipt and the file's bytes are unchanged.
 - **WSL fix-binary interop is refused by name.** A WSL2 host whose enabled `binfmt_misc` Windows handler has the
   fix-binary (`F`) flag, as WSL 3.0.5.0 registers `WSLInterop`, now stops at `host-presence` with the new reason
   `wsl-interop-fixed-binary` (both native result schemas) and fixed guidance, instead of `isolation-unobserved`.

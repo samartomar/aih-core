@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { apply, listManagedSelections, prepare, prepareManagedRemoval } from '../dist/core/engine-api.js';
@@ -101,6 +101,50 @@ test('a crash between a file effect and its custody is settled from the target: 
     assert.deepEqual(Object.keys(done.members).sort(), (name === 'copied' ? ['notes/LICENSE', 'notes/SKILL.md'] : ['notes/LICENSE', 'notes/SKILL.md', 'notes/reference.md']).map(keyOf).sort());
     assert.equal(done.items[id].installState, undefined);
     assert.equal(done.items[id].pending, undefined);
+    assert.equal((await row(target)).installState, 'complete');
+  }
+});
+
+test('a crash between publishing a new file and removing its staged name is finished by the next Prepare or removal, and only then', async () => {
+  const reference = project('staged-reference');
+  assert.equal((await install(reference)).result.completion, 'complete');
+  const owner = readReceipt(reference).members[keyOf('notes/reference.md')];
+  const staged = '.aih-owned-file.4242.00000000-0000-4000-8000-000000000000.tmp';
+  // A new file is published by linking its staged file to the final name, then removing the staged name. `finish` and
+  // `remove` stop between the two. `foreign`: the second name is not one Core makes. `unrecorded`: the receipt holds no
+  // pending write of that file. `third`: the file has one more name besides. Each keeps the refusal and every name.
+  for (const name of ['finish', 'remove', 'foreign', 'unrecorded', 'third']) {
+    const target = project(`staged-${name}`);
+    assert.equal((await install(target, true)).result.completion, 'incomplete');
+    const path = join(target, 'notes', 'reference.md');
+    writeFileSync(path, FILES['reference.md'], { mode: 0o600 });
+    const second = join(target, 'notes', name === 'foreign' ? 'reference-copy.md' : staged);
+    linkSync(path, second);
+    if (name === 'third') linkSync(path, join(target, 'notes', 'reference-copy.md'));
+    const published = identity(path);
+    plant(receiptPath(target), owner, name === 'unrecorded' ? '1:1' : published);
+    const names = () => lstatSync(path, { bigint: true }).nlink;
+    if (name === 'foreign' || name === 'unrecorded' || name === 'third') {
+      const refused = await prepare({ useCase: 'policy', policy: policy(false), target: { project: target } }, { logging: 'off' });
+      assert.deepEqual([refused.status, refused.diagnostics.map(item => item.reason)], ['invalid', ['unsafe-path']], name);
+      assert.deepEqual([existsSync(second), names()], [true, name === 'third' ? 3n : 2n], name);
+      continue;
+    }
+    if (name === 'remove') {
+      const removal = await prepareManagedRemoval({ target: { project: target }, managementId: 'notes-managed', scope: 'project', mode: 'vibe' }, { logging: 'off' });
+      assert.equal(removal.preparation.status, 'ready', JSON.stringify(removal.preparation.diagnostics));
+      assert.deepEqual([existsSync(second), names(), identity(path)], [false, 1n, published]);
+      assert.equal((await apply(removal.preparation.prepared, approve(removal.preparation.review), { logging: 'off' })).completion, 'complete');
+      assert.equal(await row(target), undefined);
+      for (const file of Object.keys(FILES)) assert.equal(existsSync(join(target, 'notes', file)), false, file);
+      continue;
+    }
+    const finish = await prepare({ useCase: 'policy', policy: policy(false), target: { project: target } }, { logging: 'off' });
+    assert.equal(finish.status, 'ready', JSON.stringify(finish.diagnostics));
+    assert.deepEqual([existsSync(second), names(), identity(path)], [false, 1n, published]);
+    assert.equal(finish.review.operations.find(operation => operation.id === 'notes/reference').effects, 'already-satisfied');
+    assert.equal((await apply(finish.prepared, approve(finish.review), { logging: 'off' })).completion, 'complete');
+    assert.ok(readReceipt(target).members[keyOf('notes/reference.md')]);
     assert.equal((await row(target)).installState, 'complete');
   }
 });

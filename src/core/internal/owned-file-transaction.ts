@@ -5,13 +5,15 @@ import {
   lstatSync,
   linkSync,
   mkdirSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   type Stats,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isProxy } from "node:util/types";
 import { containedPath, inspectContainedRelativePath } from "./contained-path.js";
 import { readRegularFileWithStats, retryTransient } from "./fsxn.js";
@@ -30,6 +32,27 @@ export function fileIdentity(path: string): string | undefined {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+/** The name a write stages its file under, in the destination's own folder. */
+const stagedName = (): string => `.aih-owned-file.${process.pid}.${randomUUID()}.tmp`;
+const STAGED_NAME = /^\.aih-owned-file\.[0-9]+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+
+/**
+ * Finish a new file's publication that stopped halfway. An exclusive write links its staged file to the final name and
+ * then removes the staged name; a process ended between the two leaves the file with both names, and every later read
+ * refuses it as an alias. The staged name is removed only when the file at `path` has `identity` and exactly two
+ * names, and the other one is a staged name in the same folder with that identity. Returns whether it was removed;
+ * anything else leaves every name as it was.
+ */
+export function releaseStagedName(path: string, identity: string): boolean {
+  const stats = lstatSync(path, { bigint: true });
+  if (!stats.isFile() || stats.ino === 0n || stats.nlink !== 2n || `${stats.dev}:${stats.ino}` !== identity) return false;
+  const folder = dirname(path);
+  const staged = readdirSync(folder).filter(name => STAGED_NAME.test(name) && fileIdentity(join(folder, name)) === identity);
+  if (staged.length !== 1) return false;
+  unlinkSync(join(folder, staged[0] as string));
+  return true;
 }
 
 export type OwnedFileAction = "assert" | "write" | "remove";
@@ -480,7 +503,7 @@ export class OwnedFileTransaction {
         `refusing to write through a symlinked ${this.policy.label} destination: ${safeText(path)}`,
       );
     }
-    const temporary = join(directory, `.aih-owned-file.${process.pid}.${randomUUID()}.tmp`);
+    const temporary = join(directory, stagedName());
     try {
       writeFileSync(temporary, snapshot, { flag: "wx", mode });
       chmodSync(temporary, mode);

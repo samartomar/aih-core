@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, rmdirSync, readdirSync, 
 import { homedir, hostname } from 'node:os';
 import { dirname, join, isAbsolute, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { OwnedFileTransaction, fileIdentity, type OwnedFileRead } from './owned-file-transaction.js';
+import { OwnedFileTransaction, fileIdentity, releaseStagedName, type OwnedFileRead } from './owned-file-transaction.js';
 import { assertStrictJsonValueV1, assertWellFormedNfcV1, parseStrictJsonObjectV1 } from './strict-json.js';
 import { fileTransaction, pathPins, pinsMatch, sha256, userHomeRoot, validSegment } from './host-files.js';
 import { validCreatedDirectories, type CreatedDirectory } from './created-directories.js';
@@ -274,6 +274,27 @@ export function inspectTarget(root: string, path: string): OwnedFileRead {
   if (path.split('/').some(part => !validSegment(part))) return { state: 'unreadable', detail: 'invalid-path' };
   if (pathPins(root).at(-1)?.identity === 'absent') return { state: 'absent' };
   return contentTransaction(root).inspect(path);
+}
+/**
+ * Finish what a stopped run left halfway in each root: a member the receipt holds as pending with the identity of the
+ * file Core staged keeps that file's staged name when the run ended between publishing and removing it
+ * (`releaseStagedName`). That name is removed here, before anything reads the targets, through real folders inside
+ * the root only. The receipt is not changed, and a root or member that can't be read is left as it is.
+ */
+export function finishStagedWrites(roots: readonly string[]): void {
+  for (const root of new Set(roots)) {
+    let value: Ownership;
+    try { value = readOwnership(root, false).value; } catch { continue; }
+    for (const item of Object.values(value.items ?? {})) for (const entry of item.pending ?? []) {
+      if (!entry.owner || !entry.identity || entry.identity.endsWith(':0')) continue;
+      try {
+        const path = join(root, ...entry.descriptor.path.split('/'));
+        if (!containedPath(root, path)) continue;
+        pathPins(dirname(path));
+        releaseStagedName(path, entry.identity);
+      } catch { /* left for the person, as before */ }
+    }
+  }
 }
 /**
  * The custody a receipt establishes once members a crash left pending are settled against the target. Only read views

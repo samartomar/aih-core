@@ -1,6 +1,6 @@
 // Custody preflight shared by managed removal and managed update preparation: one validated read of every protected
 // receipt, the installed distribution identity, and a selection's claim classification.
-import { isContentRoot, ownershipInventory, readOwnership, readOwnershipBatch, type Ownership } from './state.js';
+import { finishStagedWrites, isContentRoot, ownershipInventory, readOwnership, readOwnershipBatch, type Ownership } from './state.js';
 import { installedDistribution } from './installed-distribution.js';
 import { claimIdentity, classifyStoredClaims, retainClaimDependencies, type Claim } from './recipe-lifecycle.js';
 import { managedRepairRemovalNeedsReconciliation } from '../../harness/runtime.mjs';
@@ -18,6 +18,7 @@ export function readImage(project: string, home: string): Image {
   let ownUnreadable = false; let inventoryFailed = false; let foreignUnverifiable = false;
   const own: [string, string | null][] = [];
   const ownRoots = [...new Set([project, home])];
+  finishStagedWrites(ownRoots);
   try {
     const stored = readOwnershipBatch(ownRoots);
     for (const root of ownRoots) {
