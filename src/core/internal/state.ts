@@ -1,6 +1,6 @@
-import { chmodSync, lstatSync, mkdirSync, readFileSync, rmdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { dirname, join, isAbsolute, relative } from 'node:path';
+import { basename, dirname, join, isAbsolute, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { OwnedFileTransaction, fileIdentity, releaseStagedName, type OwnedFileRead } from './owned-file-transaction.js';
 import { assertStrictJsonValueV1, assertWellFormedNfcV1, parseStrictJsonObjectV1 } from './strict-json.js';
@@ -282,18 +282,18 @@ export function inspectTarget(root: string, path: string): OwnedFileRead {
  * the root only. The receipt is not changed, and a root or member that can't be read is left as it is.
  */
 export function finishStagedWrites(roots: readonly string[]): void {
-  for (const root of new Set(roots)) {
-    let value: Ownership;
-    try { value = readOwnership(root, false).value; } catch { continue; }
-    for (const item of Object.values(value.items ?? {})) for (const entry of item.pending ?? []) {
-      if (!entry.owner || !entry.identity || entry.identity.endsWith(':0')) continue;
-      try {
-        const path = join(root, ...entry.descriptor.path.split('/'));
-        if (!containedPath(root, path)) continue;
-        pathPins(dirname(path));
-        releaseStagedName(path, entry.identity);
-      } catch { /* left for the person, as before */ }
-    }
+  let stored: ReturnType<typeof readOwnershipBatch>;
+  // One batch, as the reads that follow: their protection checks are then already proven.
+  try { stored = readOwnershipBatch(roots, false); } catch { return; }
+  for (const [root, { value }] of stored) for (const item of Object.values(value.items ?? {})) for (const entry of item.pending ?? []) {
+    if (!entry.owner || !entry.identity || entry.identity.endsWith(':0')) continue;
+    try {
+      const path = join(root, ...entry.descriptor.path.split('/'));
+      pathPins(dirname(path));
+      const folder = realpathSync.native(dirname(path));
+      if (!containedPath(root, folder)) continue;
+      releaseStagedName(folder, basename(path), entry.identity);
+    } catch { /* left for the person, as before */ }
   }
 }
 /**
@@ -367,7 +367,7 @@ export function readOwnership(target: string, settle = true): { value: Ownership
 }
 
 /** Protect a set of receipt paths once, then validate each value against its target. */
-export function readOwnershipBatch(targets: readonly string[]): Map<string, { value: Ownership; digest: string | null; bytes: number }> {
+export function readOwnershipBatch(targets: readonly string[], settle = true): Map<string, { value: Ownership; digest: string | null; bytes: number }> {
   const unique = [...new Set(targets)];
   const result = new Map<string, { value: Ownership; digest: string | null; bytes: number }>();
   if (unique.length === 0) return result;
@@ -385,7 +385,7 @@ export function readOwnershipBatch(targets: readonly string[]): Map<string, { va
       continue;
     }
     const value = admitOwnership(bytes, target);
-    result.set(target, { value: settled(value), digest: sha256(bytes), bytes: bytes.length });
+    result.set(target, { value: settle ? settled(value) : value, digest: sha256(bytes), bytes: bytes.length });
   }
   return result;
 }

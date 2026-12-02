@@ -41,16 +41,23 @@ const STAGED_NAME = /^\.aih-owned-file\.[0-9]+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
 /**
  * Finish a new file's publication that stopped halfway. An exclusive write links its staged file to the final name and
  * then removes the staged name; a process ended between the two leaves the file with both names, and every later read
- * refuses it as an alias. The staged name is removed only when the file at `path` has `identity` and exactly two
- * names, and the other one is a staged name in the same folder with that identity. Returns whether it was removed;
- * anything else leaves every name as it was.
+ * refuses it as an alias. `folder` is a canonical folder; the staged name is removed only when the file `name` in it has
+ * `identity` and exactly two names, `name` is not itself a staged name, the other name is the one staged name in that
+ * folder with that identity, and the folder is still the one first checked. Returns whether it was removed; anything
+ * else leaves every name as it was.
  */
-export function releaseStagedName(path: string, identity: string): boolean {
-  const stats = lstatSync(path, { bigint: true });
+export function releaseStagedName(folder: string, name: string, identity: string): boolean {
+  if (STAGED_NAME.test(name) || typeof nativeRealpath !== "function") return false;
+  const folderIdentity = (): string | undefined => {
+    const stats = lstatSync(folder, { bigint: true });
+    return stats.isDirectory() && !stats.isSymbolicLink() && nativeRealpath(folder) === folder ? `${stats.dev}:${stats.ino}` : undefined;
+  };
+  const pinned = folderIdentity();
+  if (pinned === undefined) return false;
+  const stats = lstatSync(join(folder, name), { bigint: true });
   if (!stats.isFile() || stats.ino === 0n || stats.nlink !== 2n || `${stats.dev}:${stats.ino}` !== identity) return false;
-  const folder = dirname(path);
-  const staged = readdirSync(folder).filter(name => STAGED_NAME.test(name) && fileIdentity(join(folder, name)) === identity);
-  if (staged.length !== 1) return false;
+  const staged = readdirSync(folder).filter(entry => STAGED_NAME.test(entry) && fileIdentity(join(folder, entry)) === identity);
+  if (staged.length !== 1 || folderIdentity() !== pinned) return false;
   unlinkSync(join(folder, staged[0] as string));
   return true;
 }

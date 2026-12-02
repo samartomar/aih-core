@@ -661,8 +661,9 @@ const removal = await prepareRemoval({ target: { project: '/work/app' }, scope: 
   middle of (a crash, a cancel, a stale review) has none.
   A run stopped between publishing a new file and removing its staged name (`.aih-owned-file.<pid>.<uuid>.tmp`, in
   the same folder) leaves that file with two names. The next Prepare, removal or update preparation removes the staged
-  name first, only when the receipt holds the file as a pending write with that identity and those are its only two
-  names. Any other file with more than one name is refused (`unsafe-path`).
+  name first, only when the receipt holds the file as a pending write with that identity, those are its only two
+  names, and the file is not itself named like a staged file. Any other file with more than one name is refused
+  (`unsafe-path`).
 - **Removal** names the place: a user-scope removal releases the claims of the project in `target.project` (or of
   requests that named none). With `clis`, only those CLIs' claims go; a management id with no claim for those CLIs is
   `absent`. A claim whose steps recorded no `clis` can't be split: removal by CLI is refused

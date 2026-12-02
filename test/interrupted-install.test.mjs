@@ -169,7 +169,12 @@ test('an interrupted user-scope install in Core content is found, settled, finis
   plant(receiptFile, owner, identity(path));
   assert.deepEqual((await row(target, 'user')).members.map(member => [basename(member.path), member.fileState]),
     [['LICENSE', 'matches'], ['SKILL.md', 'matches'], ['reference.md', 'matches']]);
+  // The run also stopped before removing the staged name: the next Prepare finishes that in the content root too.
+  const staged = join(content, 'notes', '.aih-owned-file.4242.00000000-0000-4000-8000-000000000000.tmp');
+  linkSync(path, staged);
   const finish = await prepare({ useCase: 'policy', policy: policy(false, 'userState'), target: { project: target } }, { logging: 'off' });
+  assert.equal(finish.status, 'ready', JSON.stringify(finish.diagnostics));
+  assert.deepEqual([existsSync(staged), lstatSync(path, { bigint: true }).nlink], [false, 1n]);
   assert.equal(finish.review.operations.find(operation => operation.id === 'notes/reference').effects, 'already-satisfied');
   assert.equal((await apply(finish.prepared, approve(finish.review), { logging: 'off' })).completion, 'complete');
   assert.equal((await row(target, 'user')).installState, 'complete');
@@ -269,6 +274,19 @@ test('the identity a write announces before publishing is the published file\'s'
     () => { throw new Error('write-ahead failed'); }));
   assert.equal(readFileSync(join(root, 'file.txt'), 'utf8'), 'two');
   assert.deepEqual(readdirSync(root), ['file.txt']);
+});
+
+test('a staged name is released only beside a final name that is not itself named like a staged file', async () => {
+  const { releaseStagedName } = await import('../dist/core/internal/owned-file-transaction.js');
+  const root = project('staged-names');
+  const [first, second] = ['1', '2'].map(n => `.aih-owned-file.${n}.00000000-0000-4000-8000-00000000000${n}.tmp`);
+  // A target named like a staged file, whose other name is the person's: neither name goes.
+  writeFileSync(join(root, first), 'theirs'); linkSync(join(root, first), join(root, 'mine.txt'));
+  assert.equal(releaseStagedName(root, first, identity(join(root, first))), false);
+  // The ordinary case beside it: the staged name goes and the final name stays.
+  writeFileSync(join(root, 'final.txt'), 'ours'); linkSync(join(root, 'final.txt'), join(root, second));
+  assert.equal(releaseStagedName(root, 'final.txt', identity(join(root, 'final.txt'))), true);
+  assert.deepEqual(readdirSync(root).sort(), [first, 'final.txt', 'mine.txt'].sort());
 });
 
 test('a run whose process ran is incomplete, not rejected, when a later step stops it', async () => {
