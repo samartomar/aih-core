@@ -50,12 +50,12 @@ const row = async (project, scope = 'project') => (await listManagedSelections({
   .selections.find(entry => entry.managementId === 'notes-managed');
 const identity = path => { const stats = lstatSync(path, { bigint: true }); return `${stats.dev}:${stats.ino}`; };
 /** Plant what a crash right after reference.md's commit leaves: its write-ahead entry naming the published file. */
-function plant(receiptFile, owner, fileIdentity) {
+function plant(receiptFile, owner, fileIdentity, stage) {
   const receipt = recordOf(readFileSync(receiptFile, 'utf8'));
   const id = Object.keys(receipt.items)[0];
   assert.equal(receipt.items[id].installState, 'interrupted');
   assert.equal(receipt.items[id].pending, undefined, 'a completed effect leaves no pending member');
-  receipt.items[id].pending = [{ key: 'notes/reference.md', descriptor: owner.descriptor, owner, identity: fileIdentity }];
+  receipt.items[id].pending = [{ key: 'notes/reference.md', descriptor: owner.descriptor, owner, identity: fileIdentity, ...(stage ? { stage } : {}) }];
   writeFileSync(receiptFile, receiptText(receipt));
   return id;
 }
@@ -114,16 +114,19 @@ test('a crash between publishing a new file and removing its staged name is fini
   // A new file is published by linking its staged file to the final name, then removing the staged name. `finish` and
   // `remove` stop between the two. `foreign`: the second name is not one Core makes. `unrecorded`: the receipt holds no
   // pending write of that file. `third`: the file has one more name besides. Each keeps the refusal and every name.
-  for (const name of ['finish', 'remove', 'foreign', 'unrecorded', 'third']) {
+  for (const name of ['finish', 'remove', 'recorded-directory', 'foreign', 'unrecorded', 'third']) {
     const target = project(`staged-${name}`);
     assert.equal((await install(target, true)).result.completion, 'incomplete');
     const path = join(target, 'notes', 'reference.md');
     writeFileSync(path, FILES['reference.md'], { mode: 0o600 });
-    const second = join(target, 'notes', name === 'foreign' ? 'reference-copy.md' : staged);
+    const directory = name === 'recorded-directory' ? '.aih-owned-stage.4242.00000000-0000-4000-8000-000000000000' : '';
+    if (directory) mkdirSync(join(target, 'notes', directory));
+    const second = join(target, 'notes', directory, name === 'foreign' ? 'reference-copy.md' : staged);
     linkSync(path, second);
     if (name === 'third') linkSync(path, join(target, 'notes', 'reference-copy.md'));
     const published = identity(path);
-    plant(receiptPath(target), owner, name === 'unrecorded' ? '1:1' : published);
+    plant(receiptPath(target), owner, name === 'unrecorded' ? '1:1' : published,
+      directory ? { name: directory, identity: identity(dirname(second)), file: staged } : undefined);
     const names = () => lstatSync(path, { bigint: true }).nlink;
     if (name === 'foreign' || name === 'unrecorded' || name === 'third') {
       const refused = await prepare({ useCase: 'policy', policy: policy(false), target: { project: target } }, { logging: 'off' });
@@ -143,6 +146,7 @@ test('a crash between publishing a new file and removing its staged name is fini
     const finish = await prepare({ useCase: 'policy', policy: policy(false), target: { project: target } }, { logging: 'off' });
     assert.equal(finish.status, 'ready', JSON.stringify(finish.diagnostics));
     assert.deepEqual([existsSync(second), names(), identity(path)], [false, 1n, published]);
+    if (directory) assert.equal(existsSync(dirname(second)), false);
     assert.equal(finish.review.operations.find(operation => operation.id === 'notes/reference').effects, 'already-satisfied');
     assert.equal((await apply(finish.prepared, approve(finish.review), { logging: 'off' })).completion, 'complete');
     assert.ok(readReceipt(target).members[keyOf('notes/reference.md')]);
@@ -150,12 +154,12 @@ test('a crash between publishing a new file and removing its staged name is fini
   }
 });
 
-function interruptWrite(target, phase) {
+function interruptWrite(target, phase, staging = '', document = policy(false)) {
   const member = join(target, 'notes', 'SKILL.md');
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/staged-install-host.mjs', import.meta.url)), member, phase,
-    JSON.stringify({ useCase: 'policy', policy: policy(false), target: { project: target } })],
+    JSON.stringify({ useCase: 'policy', policy: document, target: { project: target } }), staging],
   { env, encoding: 'utf8', windowsHide: true, timeout: 60000 });
   assert.ifError(child.error);
   assert.ok(child.signal === 'SIGKILL' || process.platform === 'win32' && child.status !== 0, child.stderr);
@@ -188,21 +192,9 @@ for (const phase of ['before-publication', 'after-publication']) test(`an interr
   if (published) assert.equal(identity(member), publishedIdentity);
 });
 
-test('a stop before the staging directory was recorded can only leave an empty directory', async () => {
-  const target = project('before-reservation');
-  const empty = interruptWrite(target, 'before-reservation');
-  assert.deepEqual(readdirSync(empty), []);
-  const { prepared, result } = await install(target);
-  assert.equal(prepared.review.operations.find(operation => operation.id === 'notes/skill').effects, 'create-file');
-  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
-  const notes = join(target, 'notes');
-  assert.deepEqual(readdirSync(notes, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name).sort(), Object.keys(FILES).sort());
-  assert.deepEqual(readdirSync(empty), [], 'a directory without an ownership record is left in place');
-});
-
-test('a stop before the staged file was recorded leaves its empty placeholder after a reviewed finish', async () => {
+test('when delete-on-close staging is unavailable, a stop before the identity was recorded leaves an empty placeholder', async () => {
   const target = project('before-file-identity');
-  const stage = interruptWrite(target, 'before-file-identity');
+  const stage = interruptWrite(target, 'before-file-identity', 'fallback');
   const placeholder = identity(stage);
   assert.equal(readFileSync(stage, 'utf8'), '');
   assert.deepEqual((await row(target)).members, []);
@@ -216,7 +208,7 @@ test('a stop before the staged file was recorded leaves its empty placeholder af
 
 test('a reviewed finish preserves an unknown empty file at the exact reserved staging path', async () => {
   const target = project('unrecorded-empty-replacement');
-  const stage = interruptWrite(target, 'before-file-identity');
+  const stage = interruptWrite(target, 'before-file-identity', 'fallback');
   const original = identity(stage);
   renameSync(stage, join(target, 'original-empty-file'));
   writeFileSync(stage, '', { flag: 'wx' });
@@ -227,6 +219,78 @@ test('a reviewed finish preserves an unknown empty file at the exact reserved st
   assert.ok(existsSync(stage), 'recovery must preserve an empty file with no recorded identity');
   assert.equal(readFileSync(stage, 'utf8'), '');
   assert.equal(identity(stage), unowned);
+});
+
+for (const mode of [0o600, 0o400]) test(`Windows removes the unrecorded staging name when the installer is killed (${mode === 0o400 ? 'read-only' : 'writable'} file)`, { skip: process.platform !== 'win32' }, async () => {
+  const target = project(`windows-before-file-identity-${mode.toString(8)}`);
+  const folder = join(target, 'notes');
+  mkdirSync(folder);
+  writeFileSync(join(folder, 'unrelated.txt'), 'Keep me.\n');
+  const document = policy(false);
+  document.selections[0].recipe.inline.operations[0].mode = mode;
+  const stage = interruptWrite(target, 'before-file-identity', '', document);
+  assert.equal(existsSync(stage), false, 'no unrecorded staging name survives a process kill');
+  assert.deepEqual(readdirSync(folder), ['unrelated.txt']);
+  const prepared = await prepare({ useCase: 'policy', policy: document, target: { project: target } }, { logging: 'off' });
+  assert.equal(prepared.status, 'ready', JSON.stringify(prepared.diagnostics));
+  const result = await apply(prepared.prepared, approve(prepared.review), { logging: 'off' });
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.deepEqual(readdirSync(folder).sort(), [...Object.keys(FILES), 'unrelated.txt'].sort());
+  assert.equal(readFileSync(join(folder, 'unrelated.txt'), 'utf8'), 'Keep me.\n');
+  assert.equal(lstatSync(join(folder, 'SKILL.md')).mode & 0o200, mode & 0o200);
+});
+
+test('Windows keeps exactly the recorded link when the installer is killed during staging handoff', { skip: process.platform !== 'win32' }, async () => {
+  const target = project('windows-staging-handoff');
+  const folder = join(target, 'notes');
+  const stage = interruptWrite(target, 'after-staging-handoff');
+  assert.equal(readFileSync(stage, 'utf8'), '');
+  assert.deepEqual(readdirSync(folder), [basename(stage)]);
+  assert.equal(lstatSync(stage, { bigint: true }).nlink, 1n);
+  const { result } = await install(target);
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.deepEqual(readdirSync(folder).sort(), Object.keys(FILES).sort());
+});
+
+test('Windows creates and replaces managed files with the same inherited ACL as a file opened in the destination', { skip: process.platform !== 'win32' }, async () => {
+  const { windowsPowerShell } = await import('../dist/core/internal/system-root.js');
+  const target = project('windows-inherited-acl');
+  const folder = join(target, 'notes');
+  mkdirSync(folder);
+  const acl = (script, paths = []) => {
+    const result = spawnSync(windowsPowerShell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${script}`], {
+      env: { ...process.env, AIHQ_TEST_ACL_FOLDER: folder, AIHQ_TEST_ACL_FILES: JSON.stringify(paths) }, encoding: 'utf8', windowsHide: true, timeout: 15000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  // A direct-child file ACE is lost if the writer creates the inode under a different parent or another subdirectory.
+  acl(`$folder=$env:AIHQ_TEST_ACL_FOLDER
+    $acl=[System.IO.Directory]::GetAccessControl($folder)
+    $sid=New-Object System.Security.Principal.SecurityIdentifier('S-1-5-21-12121212-13131313-14141414-1234')
+    $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'Read','ObjectInherit','NoPropagateInherit','Allow')
+    $acl.AddAccessRule($rule)
+    [System.IO.Directory]::SetAccessControl($folder,$acl)`);
+  const baseline = join(folder, 'baseline.txt');
+  const replaced = join(folder, 'SKILL.md');
+  writeFileSync(baseline, 'Control.\n');
+  writeFileSync(replaced, 'Previous bytes.\n');
+  const prepared = await prepare({ useCase: 'policy', policy: policy(false), target: { project: target },
+    resolutions: [{ selectionId: 'notes', operationId: 'skill', choice: 'replace', observedSha256: sha256('Previous bytes.\n') }] }, { logging: 'off' });
+  assert.equal(prepared.status, 'ready', JSON.stringify(prepared.diagnostics));
+  assert.equal(prepared.review.operations.find(operation => operation.id === 'notes/skill').effects, 'replace-file');
+  const result = await apply(prepared.prepared, approve(prepared.review), { logging: 'off' });
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.equal(readFileSync(replaced, 'utf8'), FILES['SKILL.md']);
+
+  const rows = acl(`foreach($file in (ConvertFrom-Json $env:AIHQ_TEST_ACL_FILES)) {
+    $acl=[System.IO.File]::GetAccessControl($file)
+    [Console]::WriteLine($acl.GetSecurityDescriptorSddlForm('Owner,Access'))
+  }`, [baseline, replaced, join(folder, 'LICENSE')]).split(/\r?\n/);
+  assert.match(rows[0], /S-1-5-21-12121212-13131313-14141414-1234/);
+  assert.deepEqual(rows.slice(1), [rows[0], rows[0]]);
+  assert.deepEqual(readdirSync(folder).sort(), [...Object.keys(FILES), basename(baseline)].sort());
 });
 
 test('a reviewed finish leaves an unowned replacement even when it uses the exact staged name and bytes', async () => {

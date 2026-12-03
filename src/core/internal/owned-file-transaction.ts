@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
   fchmodSync,
   fstatSync,
   lstatSync,
@@ -42,20 +43,24 @@ export function fileIdentity(path: string): string | undefined {
 const stagedName = (): string => `.aih-owned-file.${process.pid}.${randomUUID()}.tmp`;
 const STAGED_NAME = /^\.aih-owned-file\.[0-9]+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 const STAGE_FOLDER = /^\.aih-owned-stage\.[0-9]+\.[0-9a-f-]{36}$/;
+const DELETE_ON_CLOSE = (constants as Record<string, number | undefined>).UV_FS_O_TEMPORARY ?? 0;
 
-export interface StageDirectory { name: string; identity: string; file: string }
+export type StageReservation =
+  | { name: string; identity: string; file: string }
+  | { kind: "link"; identity: string; file: string };
 
-export function validStageDirectory(value: unknown): value is StageDirectory {
+export function validStageReservation(value: unknown): value is StageReservation {
   if (!value || typeof value !== 'object' || Object.keys(value).length !== 3) return false;
-  const { name, identity, file } = value as StageDirectory;
-  return typeof name === 'string' && STAGE_FOLDER.test(name) && typeof identity === 'string' && /^\d{1,40}:[1-9]\d{0,39}$/.test(identity) &&
-    typeof file === 'string' && STAGED_NAME.test(file);
+  const reservation = value as StageReservation;
+  if (typeof reservation.identity !== 'string' || !/^\d{1,40}:[1-9]\d{0,39}$/.test(reservation.identity) ||
+      typeof reservation.file !== 'string' || !STAGED_NAME.test(reservation.file)) return false;
+  return 'kind' in reservation ? reservation.kind === 'link' : typeof reservation.name === 'string' && STAGE_FOLDER.test(reservation.name);
 }
 
-/** Remove only the exact staged name in a directory this write created. Never remove any other entry or the final name. */
-export function releaseRecordedStage(folder: string, final: string, stage: StageDirectory, identity?: string): void {
-  if (!validStageDirectory(stage) || !nativeRealpath || nativeRealpath(folder) !== folder) return;
-  const directory = join(folder, stage.name);
+/** Remove only a proven staging name. A dedicated staging directory can also be removed once empty. */
+export function releaseRecordedStage(folder: string, final: string, stage: StageReservation, identity?: string): void {
+  if (!validStageReservation(stage) || !nativeRealpath || nativeRealpath(folder) !== folder || final.toLowerCase() === stage.file.toLowerCase()) return;
+  const directory = 'name' in stage ? join(folder, stage.name) : folder;
   const stillOwned = () => {
     const stats = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
     return stats?.isDirectory() && `${stats.dev}:${stats.ino}` === stage.identity && nativeRealpath(directory) === directory;
@@ -69,10 +74,54 @@ export function releaseRecordedStage(folder: string, final: string, stage: Stage
     if (!stillOwned() || fileIdentity(temporary) !== identity) return;
     unlinkSync(temporary);
   }
-  if (stillOwned()) {
+  if ('name' in stage && stillOwned()) {
     try { rmdirSync(directory); }
     catch (error) { if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
   }
+}
+
+/** Unsupported filesystem primitives, or permission to open the extra delete-on-close lease was refused. */
+function unavailableLease(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code !== undefined && ['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EACCES', 'EPERM'].includes(code);
+}
+
+/**
+ * Windows removes the original link on close, including process exit. Record the exact inode before making a second
+ * link, which survives close. Creating the inode in the destination folder gives it the destination's inherited ACL.
+ */
+function writeLeasedStage({ directory, final, pinned, contents, mode, assertDestination, staged, publish }: {
+  directory: string; final: string; pinned: string; contents: Buffer; mode: number;
+  assertDestination: () => void;
+  staged: (identity: string, stage: StageReservation) => void;
+  publish: (temporary: string, identity: string) => void;
+}): boolean {
+  const lease = join(directory, stagedName());
+  const stage: StageReservation = { kind: 'link', identity: pinned, file: stagedName() };
+  const temporary = join(directory, stage.file);
+  let file: number;
+  // Windows refuses delete-on-close for a file created with the read-only attribute. Set the reviewed mode before publication.
+  try { file = openSync(lease, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | DELETE_ON_CLOSE, mode | 0o200); }
+  catch (error) { if (unavailableLease(error)) return false; throw error; }
+  let recorded: string | undefined;
+  try {
+    try {
+      const stats = fstatSync(file, { bigint: true });
+      const identity = `${stats.dev}:${stats.ino}`;
+      staged(identity, stage);
+      recorded = identity;
+      assertDestination();
+      if (fileIdentity(lease) !== identity) throw new Error('staging file changed before handoff');
+      try { retryTransient(() => linkSync(lease, temporary)); }
+      catch (error) { if (unavailableLease(error)) return false; throw error; }
+      writeFileSync(file, contents);
+      fchmodSync(file, mode);
+    } finally { closeSync(file); }
+    publish(temporary, recorded);
+  } finally {
+    releaseRecordedStage(directory, final, stage, recorded);
+  }
+  return true;
 }
 
 /**
@@ -524,13 +573,10 @@ export class OwnedFileTransaction {
     return current;
   }
 
-  /**
-   * A journaled write reserves its empty staging directory before opening a temporary file. `staged` receives the
-   * empty file's identity before any payload is written. A throw from either callback leaves the destination untouched.
-   */
-  writeAtomic(path: string, contents: Buffer, mode: number, exclusive = false, staged?: (identity: string) => void,
-    reserve?: (stage: StageDirectory) => void): void {
-    if (!validPath(path) || !Buffer.isBuffer(contents) || !validMode(mode) || (reserve && !staged)) {
+  /** `staged` receives the empty file's identity before any payload is written. A throw leaves the destination untouched. */
+  writeAtomic(path: string, contents: Buffer, mode: number, exclusive = false, staged?: (identity: string, stage?: StageReservation) => void,
+    journaled = false): void {
+    if (!validPath(path) || !Buffer.isBuffer(contents) || !validMode(mode) || (journaled && !staged)) {
       throw new Error(`invalid ${this.policy.label} write`);
     }
     this.assertAction(path, "write");
@@ -542,55 +588,45 @@ export class OwnedFileTransaction {
     const directory = this.prepareDirectory(path);
     // The final name is placed in the canonical folder just checked, never re-resolved from the root by path.
     const pinned = this.directoryIdentity(directory, path);
-    const target = join(directory, path.split("/").at(-1) as string);
+    const final = path.split("/").at(-1)!;
+    const target = join(directory, final);
     if (lstatOrAbsent(target, this.policy.label)?.isSymbolicLink() === true) {
       throw new Error(
         `refusing to write through a symlinked ${this.policy.label} destination: ${safeText(path)}`,
       );
     }
+    const assertDestination = () => {
+      if (this.directoryIdentity(directory, path) !== pinned)
+        throw new Error(`${this.policy.label} destination parent changed before commit: ${safeText(path)}`);
+    };
+    const publish = (temporary: string, identity: string | undefined) => {
+      assertDestination();
+      if (fileIdentity(temporary) !== identity) throw new Error(`${this.policy.label} staging file changed before commit: ${safeText(path)}`);
+      // A newly reviewed file must not replace a file created by another process after assertExpected.
+      if (exclusive) retryTransient(() => linkSync(temporary, target));
+      else retryTransient(() => renameSync(temporary, target));
+    };
+    if (journaled && staged && process.platform === 'win32' && DELETE_ON_CLOSE !== 0 &&
+        writeLeasedStage({ directory, final, pinned, contents: snapshot, mode, assertDestination, staged, publish })) return;
+
     const name = stagedName();
-    let stage: StageDirectory | undefined;
+    const stage: StageReservation | undefined = journaled ? { kind: 'link', identity: pinned, file: name } : undefined;
+    const temporary = join(directory, name);
     let identity: string | undefined;
     let recordedIdentity: string | undefined;
-    let folder = directory;
-    let temporary = join(folder, name);
-    const assertStageDirectory = () => {
-      if (stage && this.directoryIdentity(folder, path) !== `${stage.identity}:${folder}`)
-        throw new Error(`${this.policy.label} staging directory changed before commit: ${safeText(path)}`);
-    };
     try {
-      if (reserve) {
-        const directoryName = `.aih-owned-stage.${process.pid}.${randomUUID()}`;
-        folder = join(directory, directoryName);
-        mkdirSync(folder, { mode: this.policy.stateDirectoryMode });
-        const stats = lstatSync(folder, { bigint: true });
-        stage = { name: directoryName, identity: `${stats.dev}:${stats.ino}`, file: name };
-        assertStageDirectory();
-        reserve(stage);
-        assertStageDirectory();
-        temporary = join(folder, name);
-      }
       const file = openSync(temporary, "wx", mode);
       try {
         const stats = fstatSync(file, { bigint: true });
         identity = `${stats.dev}:${stats.ino}`;
-        if (staged) staged(identity);
+        if (staged) staged(identity, stage);
         if (stage) recordedIdentity = identity;
         writeFileSync(file, snapshot);
         fchmodSync(file, mode);
       } finally { closeSync(file); }
-      // The folder must still be the one checked: same identity, same canonical place, inside the root.
-      if (this.directoryIdentity(directory, path) !== pinned) {
-        throw new Error(`${this.policy.label} destination parent changed before commit: ${safeText(path)}`);
-      }
-      assertStageDirectory();
-      if (fileIdentity(temporary) !== identity) throw new Error(`${this.policy.label} staging file changed before commit: ${safeText(path)}`);
-      // A newly reviewed file must not replace a file created by another process
-      // after assertExpected. Linking the same-volume staging file is exclusive.
-      if (exclusive) retryTransient(() => linkSync(temporary, target));
-      else retryTransient(() => renameSync(temporary, target));
+      publish(temporary, identity);
     } finally {
-      if (stage) releaseRecordedStage(directory, path.split("/").at(-1)!, stage, recordedIdentity);
+      if (stage) releaseRecordedStage(directory, final, stage, recordedIdentity);
       else if (identity !== undefined && identity === fileIdentity(temporary)) rmSync(temporary, { force: true });
     }
   }
@@ -602,7 +638,7 @@ export class OwnedFileTransaction {
         nativeRealpath(directory) !== directory || !containedPath(this.root, directory)) {
       throw new Error(`${this.policy.label} destination parent changed before commit: ${safeText(path)}`);
     }
-    return `${stats.dev}:${stats.ino}:${directory}`;
+    return `${stats.dev}:${stats.ino}`;
   }
 
   remove(path: string): void {
@@ -641,8 +677,8 @@ export class OwnedFileTransaction {
   }
 
   /** `staged` is called for each written step, before its destination changes (see `writeAtomic`). */
-  commit(input: readonly OwnedFileStep[], staged?: (path: string, identity: string) => void,
-    reserve?: (path: string, stage: StageDirectory) => void): void {
+  commit(input: readonly OwnedFileStep[], staged?: (path: string, identity: string, stage?: StageReservation) => void,
+    journaled = false): void {
     const steps = snapshotSteps(input, this.policy);
     for (const step of steps) this.assertSafeParents(step.path);
     const applied: OwnedFileStep[] = [];
@@ -652,7 +688,7 @@ export class OwnedFileTransaction {
         if (step.action === "assert") continue;
         if (step.action === "remove") this.remove(step.path);
         else this.writeAtomic(step.path, step.contents as Buffer, step.mode, 'absent' in step.expect,
-          staged && (identity => staged(step.path, identity)), reserve && (stage => reserve(step.path, stage)));
+          staged && ((identity, stage) => staged(step.path, identity, stage)), journaled);
         applied.push(step);
       }
     } catch (error) {

@@ -16,7 +16,7 @@ import { bindHookGroup, redactHookBindings } from './internal/hook-bindings.js';
 import { recipeFormatsForPolicy } from './internal/recipe-formats.js';
 import { dependencyOrder, inputAccepts } from './internal/policy-validation.js';
 import { directoryIdentity, directoryMap, directoryRecords, directoryParents, removeCreatedDirectories, type CreatedDirectories } from './internal/created-directories.js';
-import type { StageDirectory } from './internal/owned-file-transaction.js';
+import type { StageReservation } from './internal/owned-file-transaction.js';
 import { canonicalTarget, fileTransaction, pathPins, pinsMatch, portableSegment, projectRoot, userHomeRoot, sha256, validSegment, type PathPin } from './internal/host-files.js';
 import { admitWrittenOwnership, contentTransaction, isContentRoot, ownershipDigest, ownershipInventory, lockTarget, waitLockTarget, ownershipPath, protectState, stateWritten, writeStateFile, readOwnership, validateOwnership, stageOwnership, sealOwnership, ownershipText, OWNERSHIP_RECORD_BYTES, stateFiles, stateRoot, writeHistory, finishStagedWrites, type AdmittedImage, type AdmittedReceipts, type Ownership, type Owner } from './internal/state.js';
 import { captureRecipeReference, captureInlineMaterials, createMaterialCaptureBudget, MaterialCaptureError,
@@ -2049,8 +2049,7 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
         // A written file is recorded with the identity of the staged file that replaces the destination.
         const attempting = step.item && !step.lifecycle ? pendingMembers(step, state.ownership.get(step.root)!.value) : [];
         let pendingFailed = false;
-        let stage: StageDirectory | undefined;
-        const writeAhead = (identity?: string) => {
+        const writeAhead = (identity?: string, stage?: StageReservation) => {
           const tracked = metadataState.ownership.get(step.root!)!;
           const next: Ownership = { ...tracked.value, members: { ...tracked.value.members } };
           attemptItem(next, step.item!.id, attempting.map(entry => ({ ...entry, ...(identity ? { identity } : {}), ...(stage ? { stage } : {}) })));
@@ -2071,8 +2070,7 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
             ...(step.after === null ? {} : { contents: step.after }),
             ...(step.before ? { prior: step.before, priorMode: step.mode } : {}),
             expect: step.before === null ? { absent: true } : { sha256: sha256(step.before!) } }],
-            journaled ? (_path, identity) => writeAhead(identity) : undefined,
-            journaled ? (_path, reservation) => { stage = reservation; writeAhead(); } : undefined);
+            journaled ? (_path, identity, reservation) => writeAhead(identity, reservation) : undefined, journaled);
           operation.application = 'applied';
           const createdParents = pathPins(join(step.root, ...step.path.split('/'))).slice(0, -1);
           for (const remaining of state.steps.slice(index + 1)) {
@@ -2483,7 +2481,7 @@ function pendingMembers(step: PreparedStep, value: Ownership): PendingMember[] {
 function reservePending(value: Ownership, steps: PreparedStep[]): void {
   const identity = `${2n ** 64n - 1n}:${2n ** 64n - 1n}`;
   const suffix = '0000000000.00000000-0000-4000-8000-000000000000';
-  const stage = { name: `.aih-owned-stage.${suffix}`, identity, file: `.aih-owned-file.${suffix}.tmp` };
+  const stage: StageReservation = { kind: 'link', identity, file: `.aih-owned-file.${suffix}.tmp` };
   let largest: { step: PreparedStep; entries: PendingMember[]; bytes: number } | undefined;
   for (const step of steps) {
     const pending = pendingMembers(step, value);

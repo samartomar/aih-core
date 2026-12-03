@@ -4,29 +4,26 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname } from 'node:path';
 
-const [, , member, phase, request] = process.argv;
+const [, , member, phase, request, staging] = process.argv;
 const folder = dirname(member);
 const stop = path => {
   fs.writeSync(1, JSON.stringify({ phase, path }));
   process.kill(process.pid, 'SIGKILL');
 };
-const isStage = path => typeof path === 'string' && dirname(path) === folder && basename(path).startsWith('.aih-owned-stage.');
-const mkdir = fs.mkdirSync;
-fs.mkdirSync = (path, options) => {
-  const result = mkdir(path, options);
-  if (phase === 'before-reservation' && isStage(path)) stop(path);
-  return result;
-};
+const isStage = path => typeof path === 'string' && dirname(path) === folder && basename(path).startsWith('.aih-owned-file.');
 const open = fs.openSync;
 fs.openSync = (path, flags, mode) => {
+  const leased = typeof flags === 'number' && Boolean(flags & fs.constants.UV_FS_O_TEMPORARY);
+  if (leased && staging === 'fallback') throw Object.assign(new Error('delete on close unavailable'), { code: 'ENOTSUP' });
   const result = open(path, flags, mode);
-  if (phase === 'before-file-identity' && typeof path === 'string' && flags === 'wx' && isStage(dirname(path))) stop(path);
+  if (phase === 'before-file-identity' && (flags === 'wx' || leased) && isStage(path)) stop(path);
   return result;
 };
 const link = fs.linkSync;
 fs.linkSync = (from, to) => {
   if (phase === 'before-publication' && to === member) stop(from);
   link(from, to);
+  if (phase === 'after-staging-handoff' && isStage(from) && isStage(to)) stop(to);
   if (phase === 'after-publication' && to === member) stop(from);
 };
 syncBuiltinESMExports();

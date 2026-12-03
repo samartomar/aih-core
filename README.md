@@ -659,11 +659,11 @@ const removal = await prepareRemoval({ target: { project: '/work/app' }, scope: 
   failed, or was `not-attempted` because of a failure it depends on) stays `interrupted`, as the next Prepare finishes
   it, and carries `lastRun: { runId, outcome: 'failed' | 'not-attempted', reason? }`; an install a run stopped in the
   middle of (a crash, a cancel, a stale review) has none.
-  A run stopped between publishing a new file and removing its staged name (`.aih-owned-file.<pid>.<uuid>.tmp`, in
-  the same folder) leaves that file with two names. The next Prepare, removal or update preparation removes the staged
-  name first, only when the receipt holds the file as a pending write with that identity, those are its only two
-  names, and the file is not itself named like a staged file. Any other file with more than one name is refused
-  (`unsafe-path`).
+  Fresh Prepare, removal and update preparation can recover an interrupted write when the recorded directory
+  and file identities still match. On supported Windows filesystems, closing a stopped writer releases its initial
+  temporary name. Recovery can then remove the exact recorded staging name before or after publication.
+  Old receipts that record only a published file's identity can recover its proven pair of hard links.
+  Other unexpected hard links are refused (`unsafe-path`). State and recovery below describes the fallback.
 - **Removal** names the place: a user-scope removal releases the claims of the project in `target.project` (or of
   requests that named none). With `clis`, only those CLIs' claims go; a management id with no claim for those CLIs is
   `absent`. A claim whose steps recorded no `clis` can't be split: removal by CLI is refused
@@ -1532,7 +1532,7 @@ Core uses the current account's `~/.aih/core` for protected ownership records, r
 
 New files use reviewed mode 0600 by default and newly needed parent directories use 0700 on POSIX; Windows files inherit the selected directory's ACL. Core's private state has restricted ownership/ACLs. A recovery manifest points to private original-file snapshots for manual inspection; it is never a resumable plan.
 
-For journaled install writes, Core records the staging directory and staged file identity before writing payload bytes. After an interruption, the next Prepare can remove a staged copy whose identity it can verify from that record. A stop before the directory is recorded can leave an empty staging directory. A stop after opening the staged file and before recording its identity can leave an empty file in that directory. Core preserves either unrecorded object.
+For journaled install writes, Core stages the file in the destination directory and records its identity before writing payload bytes. On Windows filesystems that support delete-on-close and hard links, the operating system removes the first staging name when Core closes the file handle or the installer stops. Core records the identity before creating a second name that survives the close. The next Prepare can remove that second name after an interruption by verifying the recorded identity. When those filesystem features are unavailable, a stop before the identity is recorded can leave an empty staging file that Core preserves. Core also preserves unrecorded staging entries left by older versions.
 
 Core removes a removal run's recovery folder only after a complete, verified cleanup: at least one cleanup member was checked, every checked member is `absent` or `present-matching`, and no content or claim was kept. Failed, partial or kept removals retain recovery data; an unsuccessful recovery-folder cleanup retains it too. There is no automatic expiry of retained recovery data or run history. The public `urn:aihq:core:run:0.1.0` result exposes `steps`, `members` and `history`, not the internal engine's historical `recovery`, `record` or `diagnostics` fields. Use [member outcomes](#what-each-result-status-lets-you-claim) for delivery claims and the [state location](#published-state-location) for protected state discovery.
 
