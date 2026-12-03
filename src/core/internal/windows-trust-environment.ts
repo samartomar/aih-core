@@ -5,19 +5,17 @@ import { sha256, userHomeRoot } from './host-files.js';
 import { memberKey } from './recipe-lifecycle.js';
 import { readOwnership, stateRoot } from './state.js';
 import { windowsPowerShell } from './system-root.js';
-import { repairIndex } from '../../harness/contracts.mjs';
+import { windowsRepairEnvironmentBindings, windowsRepairEnvironmentManagementIds } from '../../harness/runtime.mjs';
 import type { ProcessOperation, Recipe } from '../types.js';
 
 const receiptPath = ['windows-environment', 'prior.json'];
 const receiptFile = receiptPath.join('/');
-const valueNames = ['NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'] as const;
-const restorable = new Set(repairIndex.filter(repair => ['node-npm-ca', 'node-os-trust', 'user-tools-ca'].includes(repair.id)).map(repair => repair.managementId));
+const restorable = new Set(windowsRepairEnvironmentManagementIds());
 export const supportsWindowsTrustRestoration = (managementId: string) => restorable.has(managementId);
-type Name = typeof valueNames[number];
 type Value = { kind: 'String' | 'ExpandString'; value: string } | null;
-interface Change { name: Name; before: Value; after: Value }
-type Values = Partial<Record<Name, Value>>;
-const nameIsKnown = (name: Name) => valueNames.includes(name);
+interface Change { name: string; before: Value; after: Value }
+type Values = Partial<Record<string, Value>>;
+const validName = /^[A-Z_][A-Z0-9_]{0,127}$/;
 const same = (a: Value | undefined, b: Value) => a === null || b === null ? a === b : a?.kind === b.kind && a.value === b.value;
 
 export function recordWindowsTrustValues(recorded: readonly Change[], observed: readonly Change[]): Change[] {
@@ -91,8 +89,8 @@ if ($null -ne $value -or $null -ne $change.after) {
 [Console]::WriteLine('matched')
 `;
 
-function readValues(names: readonly Name[]): Values {
-  if (names.some(name => !nameIsKnown(name))) throw new Error('user-environment-invalid');
+function readValues(names: readonly string[]): Values {
+  if (names.some(name => !validName.test(name))) throw new Error('user-environment-invalid');
   const values = names.map(name => `$values['${name}']=Get-Value '${name}'`).join('\n');
   const script = readScript + "\n$values=@{}\n" + values + '\n$json=ConvertTo-Json -Compress $values; [Console]::Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))';
   const outcome = spawnSync(windowsPowerShell(), args(script), { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024, windowsHide: true });
@@ -120,8 +118,9 @@ function readReceipt(managementId: string) {
   if (!bytes || !owner?.claims?.some(claim => claim.managementId === managementId && claim.scope === 'user') || owner.sha256 !== sha256(bytes))
     throw new Error('user-environment-custody-conflict');
   const parsed = JSON.parse(bytes.toString('utf8')) as Change[];
-  if (!Array.isArray(parsed) || !parsed.length || parsed.length > valueNames.length || new Set(parsed.map(row => row?.name)).size !== parsed.length ||
-      parsed.some(row => !row || Object.keys(row).length !== 3 || !nameIsKnown(row.name) || !validValue(row.before) || !validValue(row.after) || row.after?.kind !== 'String'))
+  const ownedNames = new Set(windowsRepairEnvironmentBindings(managementId).map(binding => binding.name));
+  if (!Array.isArray(parsed) || !parsed.length || parsed.length > ownedNames.size || new Set(parsed.map(row => row?.name)).size !== parsed.length ||
+      parsed.some(row => !row || Object.keys(row).length !== 3 || !ownedNames.has(row.name) || !validValue(row.before) || !validValue(row.after) || row.after?.kind !== 'String'))
     throw new Error('user-environment-custody-conflict');
   return { path, sha256: owner.sha256, recorded: parsed };
 }
@@ -142,10 +141,10 @@ export function bindWindowsTrustRecipe(recipe: Recipe, managementId: string, man
     variantRef: string, observations: readonly { operationId: string; expectedRaw: string }[]) {
   if (process.platform !== 'win32' || !observations.length) return undefined;
   if (dirname(managedPath).toLowerCase() !== scopeDir(managementId).toLowerCase()) throw new Error('user-environment-custody-conflict');
+  const definitions = new Map(windowsRepairEnvironmentBindings(managementId, variantRef).map(row => [row.operationId, row.name]));
   const operations = observations.map(observation => {
-    const name: Name = observation.operationId === 'node-persist' ? variantRef.endsWith('/system-ca') ? 'NODE_USE_SYSTEM_CA' : 'NODE_EXTRA_CA_CERTS' :
-      observation.operationId === 'python-persist-ssl' ? 'SSL_CERT_FILE' : 'REQUESTS_CA_BUNDLE';
-    if (!['node-persist', 'python-persist-ssl', 'python-persist-requests'].includes(observation.operationId)) throw new Error('user-environment-invalid');
+    const name = definitions.get(observation.operationId);
+    if (!name) throw new Error('user-environment-invalid');
     return { name, operationId: observation.operationId, expected: Buffer.from(observation.expectedRaw.slice(6), 'base64').toString('utf8') };
   });
   const names = operations.map(row => row.name);
