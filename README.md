@@ -349,6 +349,9 @@ Any `preExisting` value a replaced configuration entry had is restored as before
 from ordinary inspection. Inspection retains its presence/version and optional
 TLS checks without launching configured MCP commands, servers or client sessions.
 Native verification uses explicit input, a disposable cell and bounded evidence.
+Start a fresh Claude sign-in on the machine or guest running the check. Run
+`claude auth login` with `CLAUDE_CONFIG_DIR` set to the sign-in directory supplied
+by the verification host. Use the bindings from that sign-in when launching sessions.
 
 ```js
 import { verifyClient } from '@aihq/core';
@@ -357,13 +360,16 @@ const result = await verifyClient({
   client: 'claude-code',
   maxTurns: selectedTotalTurns,
   maxEstimatedCostUsd: selectedTotalEstimatedUsd
-});
+}, { ...verificationBindings, admission: 'candidate-smoke' });
 ```
 
 ```sh
 aih verify-client claude-code --json
-aih verify-client claude-code --candidate-smoke --host-bindings dedicated-test.json --json
+aih verify-client claude-code --candidate-smoke --host-bindings verification-bindings.json --max-turns "$total_turns" --max-estimated-cost-usd "$total_estimated_usd" --json
 ```
+
+Set `total_turns` and `total_estimated_usd` to your selected whole-attempt totals
+before running the smoke command.
 
 A request names its tool by tool registry id; the CLI also takes an alias, so
 `aih verify-client claude` checks `claude-code`. The result is
@@ -379,7 +385,7 @@ The rest of the result keeps the retained fields: stages, sessions, proof scope,
 admission, security, cleanup and limits. Each format has one 0.1.0 schema in
 `/contracts` `schemas`: `native-verification-request`, `-result`, `-bundle` (a
 supplied configuration names its tool by registry id), `-definition` and
-`native-test-identity` (a dedicated test identity names `claude-code`). The
+`native-test-identity` (the manifest for the Claude sign-in). The
 active definitions are published as `nativeClientDefinitions` from
 `@aihq/core/harness`. The definition schema also validates the exact historical
 admitted descriptor for readers of earlier evidence. The `aih-linux-facility`
@@ -437,8 +443,8 @@ overshoot and differ from actual charges. A first-session overshoot can reduce
 or exhaust session two's remaining allowance. Neither the threshold nor the
 deadline is an actual-charge hard cap. Limit termination produces incomplete
 acceptance, even if some proof already passed, and follows the same owned-process
-cleanup. Dedicated identity, exact artifacts, numeric limits and execution
-authorization still require independent operator selection.
+cleanup. The operator selects the exact artifacts and numeric limits and
+authorizes execution. The verification bindings pin the captured sign-in.
 
 The [Claude finite-limit assessment](https://github.com/samartomar/aih-core/blob/main/docs/native-claude-finite-limits.md)
 documents the implemented estimated stopping semantics, their limitations and
@@ -450,9 +456,9 @@ client must match the positional client. `--host-bindings <host-json-file>`
 accepts only `testIdentity` and `configurationSources`, independently selected
 by a trusted Node host. Embedded paths are absolute. These files are bounded
 strict UTF-8 JSON, reject duplicate keys and links, and are never echoed.
-No ambient credentials, arbitrary commands, callbacks, environment maps or
-collector endpoints are accepted. Dedicated OAuth provisioning is an operator
-step outside verification; the normal user profile is never its credential source.
+Core stages the OAuth file identified by the explicit verification bindings and
+excludes ambient credentials. Arbitrary commands, callbacks, environment maps
+and collector endpoints are outside this interface.
 
 For supplied Claude bundles, the fixed installed adapter derives verifier-owned
 user settings from the independently verified server and query identities. It
@@ -557,10 +563,11 @@ The Windows candidate names Claude Code 2.1.285 on Windows x64
 (`10.0.26200`). The package includes a bounded Windows Job launcher, OS-bound
 named-pipe peer observation and an explicit protected cell-local OAuth file path.
 Facility availability requires actual probes; missing or changed helper/runtime
-bytes fail closed. Dedicated identity still requires operator provisioning and
-same-session authentication evidence. The candidate has no whole-client isolation
-mechanism, so useful hygiene evidence remains incomplete/unverified. See
-[Windows facilities and dedicated identity preparation](docs/native-windows-verification.md).
+bytes fail closed. The operator starts a fresh sign-in on the machine or guest
+running the check. Each session must provide its own authentication evidence.
+The candidate has no whole-client isolation mechanism, so useful hygiene
+evidence remains incomplete/unverified. See
+[Windows facilities and sign-in preparation](docs/native-windows-verification.md).
 The Linux x64 WSL2 candidate wraps the entire workload with the pinned AIH Core
 build of Anthropic Sandbox Runtime `0.0.78-aihq.1`. The bundled Linux kernel
 observer checks process ownership, authenticated IPC and cleanup. The candidate

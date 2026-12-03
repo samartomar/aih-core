@@ -48,33 +48,31 @@ Cell protection requires the current user to own every object. Windows derives
 the owner of a newly created file or directory from the creator token, separately
 from its inherited permissions. An elevated token can default to the
 Administrators group even inside a user-owned protected parent. That context
-remains unavailable: the verifier refuses the owner mismatch rather than taking
-ownership or accepting an Administrator-owned credential. Run native verification
-from the standard user context; standard-user facility evidence does not establish
-elevated-context support.
+remains unavailable. The verifier refuses the filesystem ownership mismatch.
+Run native verification from the standard user context. The facility evidence
+covers that context.
 [Windows object ownership](https://learn.microsoft.com/en-us/windows/win32/secauthz/owner-of-a-new-object)
 
-## Dedicated identity preparation
+## Sign in before verification
 
-Provisioning is separate from verification. The trusted host creates a dedicated
-login directory and a separate provisioner-owned identity directory, verifies
-their owner and protected permissions, and retains their identities. These paths
-must be designated explicitly; the normal profile, Credential Manager and Keychain
-are never credential sources.
+The verification host prepares explicit protected locations for the Claude
+sign-in and the captured verification bundle. It verifies their filesystem
+ownership and permissions and records their directory identities.
 
-The operator signs in to the dedicated test account with `claude auth login` using
-an explicitly scoped `CLAUDE_CONFIG_DIR` supplied by the host. On Windows the
-documented file channel is `.claude/.credentials.json`; the config-directory
-override relocates that file. This step does not authorize a verifier session.
+Start a fresh Claude sign-in on the machine or guest running the check. Run
+`claude auth login` with `CLAUDE_CONFIG_DIR` set to the sign-in directory supplied
+by the verification host. On Windows the documented file channel is
+`.claude/.credentials.json`. The config-directory override relocates that file.
+Authorize the verification attempt separately.
 [Claude authentication](https://code.claude.com/docs/en/authentication)
 
-The host then captures only the designated dedicated login file into `oauth.json`,
+The host captures the OAuth file from that sign-in into `oauth.json`,
 validates its closed OAuth shape, computes its byte length and digest, and generates
-`identity.json` plus the host bindings. The directory contains exactly these two
-protected files. Expected account and organization IDs come from an independently
-trusted account or organization source, not from self-matching bundle metadata.
-The operator supplies the human login and trusted identity facts; the host owns
-manifest generation, hashing, permission checks and schema validation.
+`identity.json` and `verification-bindings.json`. The protected bundle directory
+contains exactly `oauth.json` and `identity.json`. Supply `verification-bindings.json`
+to the CLI using `--host-bindings`. The operator supplies the expected account and
+organization IDs from an independently trusted source. The host generates the
+manifest, hashes the files, and checks permissions and schema validity.
 
 Before each use, the verifier rechecks the provisioned source and stages the
 credential once in its owned cell. `CLAUDE_CONFIG_DIR`, home and state paths select
@@ -85,7 +83,7 @@ provisioned source. No automatic login, refresh, logout or revocation occurs.
 ## Candidate evidence and its limits
 
 One explicit bounded candidate authorization selects the installed artifact,
-exact client/configuration/runtime bytes and dedicated host bindings. The packed
+exact client/configuration/runtime bytes and verification bindings. The packed
 API and CLI must observe initial instructions, MCP discovery and a fixed read-only
 query in two fresh sessions without reapplying configuration. Authentication needs
 same-session successful API telemetry; a protected credential file alone is not

@@ -48,9 +48,10 @@ candidates in this distribution.
 The earlier batch covered the bundled verifier mechanism with auto-memory,
 automatic marketplace installation and fast mode disabled, and MCP connections
 awaited before initialization. Its `provisioning-bound-session` identity relied
-on a dedicated login with owner-confirmed expectations. That proof lacks a runtime
-wrong-account or refresh cross-check and provider-signed attestation. This evidence
-does not cover the updated Linux candidate or Catalog's cross-client matrix.
+on a captured sign-in with independently confirmed expectations. That proof
+lacks a runtime wrong-account or refresh cross-check and provider-signed
+attestation. This evidence does not cover the updated Linux candidate or Catalog's
+cross-client matrix.
 
 ## Fixed workload boundary
 
@@ -88,7 +89,7 @@ the collector must traverse that proxy.
 Both acceptance sessions share one immutable base and once-staged supporting
 files. Reuse checks their exact bytes and file identities; concurrent use or a
 changed input refuses the session. The earlier version preflight has its own
-fixed profile and receives no dedicated identity or selected configuration.
+fixed profile and receives no OAuth credential or selected configuration.
 Per-launch derivation adds only the exact collector IP/port and enumerated IPC
 socket paths. Both the host and runner compare the full derived profile and its
 serialized bytes with the fixed base. Public requests accept no wrapper,
@@ -159,11 +160,13 @@ after process cleanup; unexpected material is preserved and cleanup stays unreso
 
 ## Identity and acknowledged limits
 
-Dedicated OAuth provisioning remains an operator step separate from verification;
-the normal login profile is never a credential source. A protected credential
-file alone is not authentication proof. Both fresh sessions require successful
-same-session API telemetry bound to the independently selected account and
-organization. File-based Linux managed policy and verified Windows host managed
+Start a fresh Claude sign-in on the machine or guest running the check. For WSL2,
+run `claude auth login` in the selected distribution with `CLAUDE_CONFIG_DIR` set
+to the sign-in directory supplied by the verification host. The host captures
+the OAuth file and binds it to independently confirmed account and organization
+IDs. The CLI takes those bindings through `--host-bindings verification-bindings.json`.
+Both fresh sessions require successful same-session API telemetry bound to those
+expectations. File-based Linux managed policy and verified Windows host managed
 policy are checked outside the sandbox. Restricting policy wins; unreadable or
 unknown policy gives unavailable. Registry, MDM and server-managed policy retain
 their explicitly unobserved limitations.
@@ -336,7 +339,7 @@ ID, time-window and duplicate checks still apply. Each present account or
 organization attribute must equal its independently provisioned expectation;
 either may be absent. This requires this verification run's successful identity
 binding, pre-staging identity recheck and exact credential/configuration staging
-from an owner-verified dedicated login. Empty strings, non-string OTLP identity
+from the captured sign-in. Empty strings, non-string OTLP identity
 values, malformed value objects and repeated identity keys within a record are
 invalid, even when repeated values match. Invalid or contradictory identity on
 any authenticated bound-session event is a sticky `identity-conflict`; subsequent
@@ -375,8 +378,8 @@ optional diagnostics record (`collector.authenticationProofKind`) and Linux
 admission record (`authenticationProofKind`). These observation channels do not
 change the closed public request/result schemas and have no default sink.
 Neither kind is provider-signed attestation. `provisioning-bound-session` relies
-on owner verification of the actual login and its independently trusted identity
-expectations, with pinned manifest and credential bytes. It loses the runtime
+on the verified sign-in and independently trusted identity expectations, with
+pinned manifest and credential bytes. It loses the runtime
 wrong-account/refresh cross-check; promotion evidence must record this limitation
 and the owner's acceptance. These observations alone do not admit a cell.
 

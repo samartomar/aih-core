@@ -10,13 +10,16 @@ import { findTool } from '../../harness/tool-registry.mjs';
 import { verifyClient, NATIVE_VERIFICATION_REQUEST, NATIVE_VERIFICATION_RESULT, type NativeVerificationControls010,
   type NativeVerificationResult010 } from '../verify-client.js';
 
+const claudeSignIn = 'Start a fresh Claude sign-in on the machine or guest running the check. ' +
+  'Run claude auth login with CLAUDE_CONFIG_DIR set to the sign-in directory supplied by the verification host.';
 const usage = 'aih verify-client <tool> [--configuration <request-json-file>]\n' +
   '  [--host-bindings <host-json-file>] [--sandbox-root <absolute-path>]\n' +
   '  [--budget-ms <1000..600000>] [--max-turns <total-turns>]\n' +
   '  [--max-estimated-cost-usd <total-usd>] [--candidate-smoke] [--json]\n' +
-  'The tool is a registry id or alias. Both finite limits are required to launch. Estimated cost can overshoot; it is not a billing cap.\n';
+  'The tool is a registry id or alias. Both finite limits are required to launch. Estimated cost can exceed the threshold and differ from actual charges.\n' +
+  `${claudeSignIn}\n`;
 const examples = 'Examples:\n  aih verify-client claude-code --json\n' +
-  '  aih verify-client claude-code --candidate-smoke --host-bindings dedicated-test.json --json\n';
+  '  aih verify-client claude-code --candidate-smoke --host-bindings verification-bindings.json --max-turns "$total_turns" --max-estimated-cost-usd "$total_estimated_usd" --json\n';
 const diagnostic = (reason: string) => ({ code: 'INPUT_INVALID', reason,
   message: 'Choose a supported client and explicit bounded verification inputs.' });
 
@@ -40,13 +43,15 @@ function emit(result: NativeVerificationResult010, json: boolean): void {
     : `Native verification: ${result.status}${result.completion ? `/${result.completion}` : ''}/${result.verdict}`,
   `Tool: ${result.client.id ?? 'unknown'}; proof scope: ${result.proofScope}; admission: ${result.admission}`,
   `Isolation: ${result.security.sandbox.level}; host secrets: ${result.security.hostSecretIsolation.outcome}`];
-  for (const stage of [...result.stages, ...result.sessions.flatMap(session => session.stages)])
+  const stages = [...result.stages, ...result.sessions.flatMap(session => session.stages)];
+  for (const stage of stages)
     lines.push(`${stage.id}${stage.session === null ? '' : ` (session ${stage.session})`}: ${stage.outcome}/${stage.reason}`);
   for (const item of result.diagnostics) lines.push(`${item.code}/${item.reason}: ${item.message}`);
-  lines.push(result.stages.some(stage => stage.outcome === 'restricted') ||
-    result.sessions.some(session => session.stages.some(stage => stage.outcome === 'restricted')) ?
-    'Ask IT or your administrator to review the effective managed restriction.' :
-    'Review the selected configuration, dedicated test identity and supported native cell prerequisites.');
+  if (stages.some(stage => stage.outcome === 'restricted'))
+    lines.push('Ask IT or your administrator to review the effective managed restriction.');
+  else if (stages.some(stage => stage.id === 'identity-binding' && ['authentication-unavailable', 'identity-binding-invalid'].includes(stage.reason)))
+    lines.push(claudeSignIn, 'Check that the verification bindings identify the protected files captured from that sign-in.');
+  else lines.push('Review the selected configuration and supported native cell prerequisites.');
   process.stdout.write(lines.join('\n') + '\n');
 }
 

@@ -1,7 +1,7 @@
 # Claude native verification: finite limits and feasibility
 
-Assessed 2026-10-12 for Claude Code **2.1.285**, the dedicated
-`claude-oauth-otel.v1` identity route and Core source
+Assessed 2026-10-12 for Claude Code **2.1.285**, the `claude-oauth-otel.v1`
+identity route and Core source
 `5da3ca97bad7ca102ea1ecbdd098d17dd7fc3ebf` (`1.0.0-dev.35`).
 
 **Claude's estimated-cost stopping control does not guarantee that actual charges
@@ -63,10 +63,12 @@ request was needed. No strict cap can be inferred from these static observations
 
 ## OAuth and the selected estimated-threshold contract
 
-The selected verifier stages an independently provisioned dedicated OAuth file;
-it excludes ambient authentication and retains independent expected account and
-organization binding. [Authentication documentation](https://code.claude.com/docs/en/authentication)
-distinguishes subscription OAuth, Console and other provider methods. OAuth
+Start a fresh Claude sign-in on the machine or guest running the check. Run
+`claude auth login` with `CLAUDE_CONFIG_DIR` set to the sign-in directory supplied
+by the verification host. The host captures the OAuth file and binds it to
+independently confirmed account and organization IDs. The verifier stages the
+captured file and excludes ambient authentication. [Authentication documentation](https://code.claude.com/docs/en/authentication)
+describes subscription OAuth, Console and other provider methods. OAuth
 identity alone does not specify plan, credit settings or an operation's bill.
 [Cost-management documentation](https://code.claude.com/docs/en/costs)
 describes account/organization usage-credit and spend settings. Those settings
@@ -126,8 +128,8 @@ are unchanged.
 these flags and client-reported cost. Nonbillable parser, closed-contract,
 synthetic-session and argv tests verify this implementation's propagation and
 fail-closed behavior. They do not establish live OAuth accounting, enforcement,
-loading or two-session native acceptance. The later native operator must select
-numeric limits and a dedicated identity and separately authorize the one attempt.
+loading or two-session native acceptance. The operator selects the numeric
+limits and separately authorizes the one attempt.
 
 ## Qualification handoff for the selected Linux cell
 
@@ -154,11 +156,12 @@ while claiming to use the immutable archive above. See the
 [Linux verification guide](native-linux-verification.md) for facility and pin
 qualification; bundled admission does not automatically admit supplied content.
 
-Once the selected estimated-threshold semantics and packaging prerequisite are qualified, the native
-owner must independently select the executor/cell, dedicated identity, trusted
-expected account/organization, supported numeric limits and explicit run
-authorization. Reserve **one acceptance attempt, two fresh sessions, no automatic
-retry**. There is currently no compliant strict-spend execution command.
+Once the selected estimated-threshold semantics and packaging prerequisite are
+qualified, select the executor and cell, start a fresh sign-in on that machine
+or guest, confirm the expected account and organization, and choose the supported
+numeric limits. Explicitly authorize **one acceptance attempt with two fresh
+sessions and no automatic retry**. There is currently no compliant strict-spend
+execution command.
 
 Rehash both archives and independently bind the manifest through trusted
 `configurationSources`. Preserve selected bytes and derived narrow settings:
