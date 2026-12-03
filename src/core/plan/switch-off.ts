@@ -15,10 +15,14 @@ import { projectRoot } from '../internal/host-files.js';
 import { readOwnership } from '../internal/state.js';
 import { register, type StepRef, type SwitchOffReadback } from './handles.js';
 import { FAILURE_RULE, digestOf, engineControls, problemsOf } from './prepare.js';
+import { admitPluginSkill, obligations, type ClaimFacts } from '../enterprise/admission.js';
+import { denialReason, organizationReview, placeClaims, type EnterpriseState } from '../enterprise/host.js';
+import type { Enterprise } from '../enterprise/plan.js';
 import type { PlanItemFacts, PluginFacts } from '../internal/custody-items.js';
 import { switchOffRoute } from '../../harness/cli-facts.mjs';
 import type { ExecutionPolicy, Json, Recipe } from '../types.js';
-import { REVIEW, type PlanControls, type RemovalResult, type Review, type ReviewConflict, type ReviewStep, type Run } from './types.js';
+import { REVIEW, type OrganizationReview, type PlanControls, type RemovalResult, type Review, type ReviewConflict, type ReviewStep, type Run } from './types.js';
+import { managementIdOf, sameProject } from './claims.js';
 
 const OPERATION = 'switch-off';
 const sha256 = (value: Buffer): string => createHash('sha256').update(value).digest('hex');
@@ -39,6 +43,35 @@ export function switchOffBlock(framework: string, item: string, name: string, ta
     content: [`[[${table.join('.')}]]`, `name = "${name}"`, 'enabled = false', ''].join(eol) };
 }
 
+type SkillEffect = NonNullable<OrganizationReview['pluginSkill']>;
+
+/** Bind admission for this configuration effect to the actual plugin's recorded source and scoped claim. */
+export function pluginSkillAdmission(enterprise: Enterprise, effect: SkillEffect, cli: string, plan: PlanItemFacts | undefined,
+    root: string, project: string | null) {
+  const organization = enterprise.state.bound.organization;
+  const subject = { item: effect.item, framework: effect.framework, kind: 'skill' as const };
+  const denials = admitPluginSkill(organization, enterprise.target, effect.direction, subject, cli, plan);
+  const key = switchOffId(effect.framework, effect.item);
+  const active: ClaimFacts = { key, managementId: effect.item, scope: 'user', clis: [cli], origin: plan?.origin ?? null,
+    items: [effect.item], kind: 'skill', framework: effect.framework, change: null };
+  const afterEffect = (recorded: ClaimFacts[], enabled: boolean): ClaimFacts[] =>
+    [...recorded.filter(claim => claim.key !== key), ...(enabled && plan ? [active] : [])];
+  const recorded = placeClaims(enterprise.target.scope, project);
+  const review = { ...organizationReview(enterprise.state.bound, enterprise.target, denials, obligations(organization, enterprise.target,
+    effect.direction === 'on' && plan ? [active] : [], afterEffect(recorded, effect.direction === 'on'))), pluginSkill: effect };
+  const state: EnterpriseState = { ...enterprise.state, root, project, pluginSkillClaims(claims) {
+    try {
+      const current = Object.values(readOwnership(root).value.items ?? {}).filter(item => item.scope === 'user' && !item.installState && item.plan);
+      const plugin = current.some(item => item.plan && sameProject(item.plan, project) && managementIdOf(item.managementId, item.plan) === effect.framework &&
+        item.plan.plugins?.some(plugin => plugin.cli === cli && plugin.skills?.[effect.item]));
+      return afterEffect(claims, plugin && !current.some(item => item.managementId === key && item.plan?.switchOff?.item === effect.item));
+    } catch {
+      return afterEffect(claims, false);
+    }
+  } };
+  return { denials, review, state };
+}
+
 /**
  * Prepares the switch-off of `item` inside the plugin `framework`: refused `switch-off-unsupported` unless a Codex plugin
  * step of that install names the item's skill. Before anything is written, the config file is parsed read-only: your own
@@ -46,13 +79,15 @@ export function switchOffBlock(framework: string, item: string, name: string, ta
  * `existing-content` conflict offered as skip only (no handle).
  */
 export async function prepareSwitchOff(framework: string, item: string, plugin: PluginFacts | undefined, plan: PlanItemFacts,
-    controls: PlanControls): Promise<RemovalResult> {
+    controls: PlanControls, enterprise?: Enterprise, project: string | null = null, claimForTarget = true): Promise<RemovalResult> {
   // The CLI's switch-off route (its config file and table) comes from the Harness CLI facts.
   const route = plugin ? switchOffRoute(plugin.cli) : undefined;
   if (!plugin || !route) return { status: 'refused', code: 'switch-off-unsupported',
     reason: `\`${item}\` can't be switched off on its own: the CLI \`${framework}\` is installed for has no supported switch-off for it. Remove the whole plugin instead.` };
   let home: string;
   try { home = projectRoot(homedir()); } catch { return { status: 'refused', code: 'home-unavailable', reason: 'The home folder is not usable.' }; }
+  const admission = enterprise && pluginSkillAdmission(enterprise, { direction: 'off', framework, item }, plugin.cli,
+    claimForTarget ? plan : undefined, home, project);
   const name = `${plugin.plugin}:${plugin.skills![item]}`;
   // The block keeps the file's own line endings; the engine pins the bytes it reads, so a later change makes Apply stale.
   let eol = '\n';
@@ -97,17 +132,18 @@ export async function prepareSwitchOff(framework: string, item: string, plugin: 
     key: block.blockId, observedSha256: before === null ? null : sha256(before), existing: existingText(before, block, name, TABLE), redacted: [],
     choices: ['skip'], detail }] : [];
   const body: Omit<Review, 'reviewDigest'> = { schema: REVIEW, request: 'removal', scope: 'user', target: { project: null }, steps: [step],
-    conflicts, failureRule: FAILURE_RULE, warnings: [] };
+    conflicts, failureRule: FAILURE_RULE, warnings: [], ...(admission ? { organization: admission.review } : {}) };
   const reviewDigest = digestOf(body, engine.review.reviewDigest);
   const review = deepFreezeStrictJsonV1({ ...body, reviewDigest } as unknown as Json) as unknown as Review;
-  const blocked = conflicts.length > 0 || !engine.prepared || !['ready', 'partial'].includes(engine.status);
+  const blocked = conflicts.length > 0 || !engine.prepared || !['ready', 'partial'].includes(engine.status) || !!admission?.denials.length;
   const entry = { managementId: framework, item, disposition: 'prepared' as const, status: blocked ? 'blocked' as const : 'ready' as const,
     members: [{ kind: 'block', path, action: 'switch-off' }] };
-  if (blocked) return { status: 'ok', entries: [entry], review };
+  if (blocked) return { status: 'ok', entries: [entry], review, ...(admission?.denials.length ?
+    { code: 'AUTHORITY_DENIED', reason: denialReason(admission.denials) } : {}) };
   const operations = new Map<string, StepRef>([[operation!.id, { step: 0, managementId }]]);
   const readback: SwitchOffReadback = { file: join(home, ...FILE), table: [...TABLE], ...block, name, step: 0, managementId };
   const handle = register({ engine: engine.prepared!, engineDigest: engine.review.reviewDigest, enginePartial: false, reviewDigest, partial: false,
-    operations, readback });
+    operations, readback, ...(admission ? { enterprise: admission.state } : {}) });
   return { status: 'ok', entries: [entry], review, handle };
 }
 

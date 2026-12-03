@@ -17,7 +17,7 @@ import { projectRoot } from '../internal/host-files.js';
 import { forgetProvenState, readOwnership } from '../internal/state.js';
 import { register, type ProgramCheck, type StepRef } from './handles.js';
 import { claimIdentity } from '../internal/recipe-lifecycle.js';
-import { prepareSwitchOff, switchOffClaims, switchOffId } from './switch-off.js';
+import { pluginSkillAdmission, prepareSwitchOff, switchOffClaims, switchOffId } from './switch-off.js';
 import { switchOffRoute } from '../../harness/cli-facts.mjs';
 import { prepare as prepareEngine } from '../recipe-engine.js';
 import { argumentsRunnable, resolveProgram } from '../internal/approved-process.js';
@@ -25,7 +25,7 @@ import { operationKey } from '../internal/operation-key.js';
 import type { PreparedHandle } from '../host-types.js';
 import type { ExecutionPolicy, Recipe } from '../types.js';
 import { FAILURE_RULE, digestOf, engineControls, launcherReview, pinnedCommand, planControls, problemsOf, shimRefusal } from './prepare.js';
-import { enterpriseContext } from '../enterprise/plan.js';
+import { enterpriseContext, type Enterprise } from '../enterprise/plan.js';
 import { admitRemovals, obligations } from '../enterprise/admission.js';
 import { denialReason, organizationReview, placeClaims, projected } from '../enterprise/host.js';
 import type { ItemRunOutcome, PlanItemFacts } from '../internal/custody-items.js';
@@ -264,7 +264,7 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
       // The item's switch-off (C45) is reviewed on its own: one entry, one marked block.
       if (entry.origin !== undefined || entry.clis !== undefined) return invalid(`/removals/${index}`, 'switch-off', 'A switch-off names only `{ managementId, item }`.');
       if (removals.length !== 1) return invalid('/removals', 'switch-off-alone', 'A switch-off is prepared on its own.');
-      return switchOff(entry.managementId, resolution.item, located.scope as 'project' | 'user', located.anchor, options);
+      return switchOff(entry.managementId, resolution.item, scope, scope === 'user' ? home : located.anchor, options, enterprise, located.project);
     }
     if (entry.item !== undefined && !resolution) {
       if (typeof entry.item !== 'string' || !ID.test(entry.item)) return invalid(`/removals/${index}/item`, 'item', 'An item is named by its id.');
@@ -287,7 +287,7 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   }
   // Removing a whole plugin also removes the switch-offs of its items: nothing is left to switch off (C45).
   if (scope === 'user') for (const selector of [...selectors])
-    for (const item of switchOffClaims(located.anchor, selector.managementId))
+    for (const item of switchOffClaims(home, selector.managementId))
       if (!selectors.some(other => other.managementId === item)) selectors.push({ index: -1 - selectors.length, managementId: item, engineIds: [item] });
   const engineOwner = new Map(selectors.flatMap(selector => selector.engineIds.map(id => [id, selector.managementId] as const)));
   const merged = (engineEntries: RemovalEntry[]): RemovalEntry[] => {
@@ -381,10 +381,29 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   })];
   // A change goes only where its entry permits removal; fulfilment is projected over the claims left (C71).
   const root = scope === 'project' ? located.anchor : home;
+  // Releasing a switch-off by itself turns a skill on. Releasing it after an actual plugin uninstallation does not.
+  const enabled = enterprise && scope === 'user' ? releasing.flatMap(entry => {
+    const disabled = facts.get(`user\0${entry.managementId}`)?.switchOff;
+    if (!disabled || plugins.some(({ managementId, plugin }) => managementId === disabled.framework && plugin.cli === disabled.cli &&
+        plugin.contains.includes(disabled.item) && Boolean(plugin.undo?.length))) return [];
+    return [disabled];
+  }) : [];
+  if (enabled.length && (removals.length !== 1 || selectors.length !== 1 || enabled.length !== 1))
+    return invalid('/removals', 'switch-off-alone', 'Prepare switching a native plugin skill back on by itself.');
+  const nativeOn = enterprise && enabled[0] ? (() => {
+    const { framework, item, cli, name } = enabled[0];
+    const claims = claimsOf(facts, 'user', framework);
+    const plan = claims.length === 1 && sameProject(claims[0]!.plan, located.project) ? claims[0]!.plan : undefined;
+    const plugin = plan && switchable(plan.plugins ?? [], item);
+    return pluginSkillAdmission(enterprise, { direction: 'on', framework, item }, cli,
+      plugin?.cli === cli && name === `${plugin.plugin}:${plugin.skills![item]}` ? plan : undefined, home, located.project);
+  })() : undefined;
   const admission = enterprise ? (() => {
     const recorded = placeClaims(scope, located.project);
     const releasing = new Set(selectors.flatMap(selector => selector.engineIds));
     const denials = admitRemovals(enterprise.state.bound.organization, enterprise.target, recorded.filter(claim => releasing.has(claim.key)));
+    if (nativeOn) return { denials: [...denials, ...nativeOn.denials],
+      review: { ...nativeOn.review, admitted: nativeOn.review.admitted && denials.length === 0, denials: [...denials, ...nativeOn.denials] } };
     const results = obligations(enterprise.state.bound.organization, enterprise.target, [], projected(recorded, releasing, []));
     return { denials, review: organizationReview(enterprise.state.bound, enterprise.target, denials, results) };
   })() : undefined;
@@ -406,7 +425,7 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   const handle = register({ engine: engine.prepared, engineDigest: engine.review.reviewDigest, enginePartial: partial, reviewDigest, partial, operations,
     claims: engineOwner, ...(links.length ? { links } : {}),
     privateInputs: bindPrivateInputs(options.privateInputs),
-    ...(enterprise ? { enterprise: { ...enterprise.state, root, project: located.project } } : {}),
+    ...(enterprise ? { enterprise: nativeOn?.state ?? { ...enterprise.state, root, project: located.project } } : {}),
     ...(program ? { before: { engine: program.engine, engineDigest: program.engineDigest, operations: program.operations, programs: program.programs,
       unremovable: program.unremovable } } : {}) });
   return { status: 'ok', entries, review, handle };
@@ -445,15 +464,16 @@ function itemInPlugin(managementId: string, item: string, scope: 'project' | 'us
   return { ...whole, contains: [...new Set(holding.flatMap(plugin => plugin.contains))].sort(), offers, choices };
 }
 /** The `switch-off` resolution for `{ managementId, item }`: `absent` when the install doesn't record the item, else its reviewed switch-off. */
-async function switchOff(framework: string, item: string, scope: 'project' | 'user', anchor: string, controls: PlanControls): Promise<RemovalResult> {
-  const root = scope === 'project' ? anchor : projectRoot(homedir());
+async function switchOff(framework: string, item: string, scope: 'project' | 'user', root: string, controls: PlanControls,
+    enterprise: Enterprise | undefined, project: string | null): Promise<RemovalResult> {
   const claims = claimsOf(planFacts([root]), scope, framework);
   const plan = claims.find(claim => claim.plan.plugins || claim.plan.localPlugin)?.plan ?? claims[0]?.plan;
   const absent: RemovalResult = { status: 'ok', entries: [{ managementId: framework, item, disposition: 'absent', members: [] }] };
   if (!plan) return absent;
   const holding = [...(plan.plugins ?? []).filter(plugin => plugin.contains.includes(item)), ...(plan.localPlugin?.contains?.includes(item) ? [null] : [])];
   if (!holding.length && plan.localPlugin?.contains !== null) return absent;
-  return prepareSwitchOff(framework, item, switchable(plan.plugins ?? [], item), plan, controls);
+  return prepareSwitchOff(framework, item, switchable(plan.plugins ?? [], item), plan, controls, enterprise, project,
+    claims.length === 1 && sameProject(plan, project));
 }
 /** The plugin step that lets this one item be switched off: a plugin of a CLI with a switch-off route (Codex) naming the item's skill (C45, C69). */
 export function switchable(plugins: PluginFacts[], item: string): PluginFacts | undefined {

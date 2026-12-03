@@ -242,6 +242,36 @@ export function admitPlan(organization: Organization, target: DeclaredTarget, pl
   return denials;
 }
 
+/** Policy for changing the enabled state of a recorded native plugin skill at user scope. */
+export function admitPluginSkill(organization: Organization, target: DeclaredTarget, direction: 'off' | 'on',
+    subject: { item: string; framework: string; kind: 'skill' }, cli: string,
+    record: Pick<PlanFacts, 'data' | 'origin'> | undefined): Denial[] {
+  const deny = (reason: string, message: string, entry?: string): Denial =>
+    ({ code: 'AUTHORITY_DENIED', reason, managementId: subject.item, message, ...(entry ? { entry } : {}) });
+  if (target.scope !== 'user' || target.client?.id !== cli || target.client.surface !== 'cli')
+    return [deny('target-unknown', 'Declare the recorded CLI at user scope to change this plugin skill.')];
+  if (!record) return [deny('plugin-skill-unavailable', 'The native plugin skill has no single claim for this target.')];
+  const denials = admitPlan(organization, target, { data: record.data, origin: record.origin, recipe: null,
+    steps: [{ step: 0, managementId: subject.item, scope: 'user', clis: [cli], subjects: [subject] }] });
+  const data = record.data;
+  if (!data || !organization.sources?.published?.some(pin => fold(pin.repository) === fold(data.repository) && pin.commit === data.commit)) {
+    if (!denials.some(entry => entry.reason === 'source-pin' || entry.reason === 'source-published'))
+      denials.push({ ...deny('source-pin', 'The organization must pin the Catalog revision recorded for this plugin.'), rule: 'sources.published' });
+  }
+  const matching = contentEntries(organization).map(entry => ({ entry, narrowed: narrowing(entry, target.scope, [cli], target.repository),
+    content: contentMatch(entry.content, subject, record.origin) })).filter(match => match.content !== 'mismatch' && match.narrowed.state !== 'not-applicable');
+  if (!matching.some(({ entry, narrowed, content }) => entry.obligation === 'permitted' && entry.content.item === subject.item &&
+      narrowed.state === 'applies' && content === 'matches')) {
+    denials.push(deny('plugin-skill-not-permitted', 'The organization must permit this exact plugin skill for the declared target.'));
+  }
+  if (direction === 'off') for (const { entry, narrowed, content } of matching) if (entry.obligation === 'required') {
+    denials.push(narrowed.state === 'applies' && content === 'matches' ?
+      deny('plugin-skill-required', `The organization requires ${named(subject)} to stay enabled.`, entry.id) :
+      deny('target-unknown', `The organization may require ${named(subject)}, and a fact it needs is not declared.`, entry.id));
+  }
+  return denials;
+}
+
 /** The change entries that govern one change identity at this place, by applicability. */
 function governing(organization: Organization, identity: string, scope: 'project' | 'user', target: DeclaredTarget) {
   return changeEntries(organization).filter(entry => entry.change.identity === identity)

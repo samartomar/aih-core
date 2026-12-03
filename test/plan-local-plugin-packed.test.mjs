@@ -31,7 +31,7 @@ test('a packed consumer installs a local plugin as one install and switches one 
       copyFileSync(new URL(`./fixtures/${name}`, import.meta.url), join(consumer, name));
     const receipt = JSON.parse(run(['plan-local-plugin-consumer.mjs']).trim().split('\n').at(-1));
     assert.equal(receipt.status, 'passed');
-    assert.equal(receipt.checks.length, 2, JSON.stringify(receipt.checks));
+    assert.equal(receipt.checks.length, 3, JSON.stringify(receipt.checks));
   } finally {
     assert.equal(dirname(realpathSync.native(root)), parent);
     rmSync(root, { recursive: true, maxRetries: 3, retryDelay: 100 });

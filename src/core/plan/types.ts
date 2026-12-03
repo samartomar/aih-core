@@ -79,6 +79,8 @@ export type OrganizationSource = { provider: 'github'; repository: { owner: stri
   revision: { kind: 'commit' | 'branch' | 'tag'; value: string } } | { provider: 'local'; path: string };
 /** The Enterprise block of a review (contract 11): enforced denials, advisory and projected fulfilment results. */
 export interface OrganizationReview {
+  /** An admitted native plugin skill configuration effect, by its recorded content and direction. */
+  pluginSkill?: { direction: 'off' | 'on'; framework: string; item: string };
   id: string; source: Json; contentDigest: string;
   target: { scope: 'project' | 'user'; client: { id: string; surface: 'cli' | 'ide' } | null; repository: string | null };
   admitted: boolean;
