@@ -371,6 +371,13 @@ aih verify-client claude-code --candidate-smoke --host-bindings verification-bin
 Set `total_turns` and `total_estimated_usd` to your selected whole-attempt totals
 before running the smoke command.
 
+Use `--model claude-opus-5-5` to request that exact Claude model, or set `model`
+in the verification request or API controls. Supply the model in one place.
+When you select a model, both sessions must produce matching, session-bound
+provider evidence. A mismatch or unavailable model evidence stops verification.
+The result records `client.requestedModel` and each confirmed
+`sessions[].observedModel`. Omit the option to use Claude's existing selection behavior.
+
 A request names its tool by tool registry id; the CLI also takes an alias, so
 `aih verify-client claude` checks `claude-code`. The result is
 `urn:aihq:core:native-verification-result:0.1.0`:

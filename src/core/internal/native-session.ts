@@ -24,6 +24,7 @@ export interface NativeClientPin {
 }
 export interface NativeIdentityCapture { credential: Buffer; expected: { accountUuid: string; organizationId: string }; sourceIdentity: unknown }
 export interface NativeSessionObservations {
+  modelObservation?: 'matched' | 'mismatch' | 'unobservable';
   /** Reliable final client estimates only; absent after crashes or ambiguous results. */
   usage?: { turns: number; estimatedCostUsd: number } | null;
   sessionId: string | null; resumed: boolean;
@@ -76,7 +77,7 @@ export interface NativeRuntime {
   protectNativeCell(cell: NativeCell, input: { deadline: number; signal?: AbortSignal }): Promise<boolean>;
   startNativeSession(input: { definition: NativeDefinition; pin: NativeClientPin; identity: NativeIdentityCapture; cell: NativeCell; material: NativeMaterial;
     guardrails?: NativeTreeFile[];
-    index: 1 | 2; challenge: string; deadline: number; limits: { maxTurns: number; maxEstimatedCostUsd: number }; signal?: AbortSignal; environment: Record<string, string>; prompt: string }): Promise<NativeSessionHandle | (NativeHelperFailure & { partial?: NativeSessionHandle })>;
+    index: 1 | 2; challenge: string; deadline: number; limits: { maxTurns: number; maxEstimatedCostUsd: number }; model?: string; signal?: AbortSignal; environment: Record<string, string>; prompt: string }): Promise<NativeSessionHandle | (NativeHelperFailure & { partial?: NativeSessionHandle })>;
   /** Fixed client-owned state for a definition; see {@link NativeStateEntry}. */
   nativeStatePaths(definition: NativeDefinition): NativeStatePaths;
   /** Separate precedence check for an inspected state file: true only when its content cannot change loading or permissions. */
@@ -121,6 +122,9 @@ export function evaluateNativeSession(result: NativeVerificationResult, session:
   if (observations.authentication === 'limited') completed.add('provider-authentication');
   for (const id of nativeSessionRows.slice(0, -1)) {
     if (managed && id === 'tool-restrictions') { row(id, 'restricted', 'managed-restriction'); continue; }
+    if (!managed && id === 'provider-authentication' && result.client.requestedModel && observations.modelObservation === 'mismatch') {
+      row(id, 'failed', 'model-mismatch'); continue;
+    }
     if (managed && !completed.has(id)) {
       session.stages.push({ id, session: session.index, outcome: 'unavailable', reason: 'not-run-after-restriction', evidence: { kind: 'none' } });
       continue;
@@ -148,6 +152,10 @@ export function evaluateNativeSession(result: NativeVerificationResult, session:
         else row(id, 'passed', 'observed', { kind: 'match', matched: true });
         break;
       case 'provider-authentication':
+        if (observations.authentication === 'matched' && result.client.requestedModel) {
+          if (observations.modelObservation !== 'matched' || !session.process.clientSessionId) { row(id, 'unavailable', 'model-unobservable'); break; }
+          session.observedModel = result.client.requestedModel;
+        }
         row(id, observations.authentication === 'matched' ? 'passed' : 'unavailable', observations.authentication === 'matched' ? 'observed' :
           observations.authentication === 'limited' ? 'limit-exceeded' : observations.authentication === 'conflict' ? 'identity-conflict' : observations.authentication === 'wrong-session' ? 'identity-session-mismatch' : 'authentication-unavailable',
           { kind: 'match', matched: observations.authentication === 'matched' });

@@ -125,6 +125,20 @@ test('verifyClient reports invalid requests with structured diagnostics', async 
   assert.equal(controls.status, 'invalid');
 });
 
+test('verifyClient takes an explicit full Claude model ID from one input and leaves defaults unchanged', async () => {
+  const model = 'claude-opus-5-5';
+  assert.deepEqual(validateFormat({ schema: REQUEST, client: 'claude-code', model }), { status: 'ok', schema: REQUEST });
+  for (const alias of ['opus', 'claude-opus', '--settings=other', 'claude-opus-5-5\n'])
+    assert.equal((await verifyClient({ schema: REQUEST, client: 'claude-code', model: alias })).status, 'invalid');
+  assert.equal((await verifyClient({ schema: REQUEST, client: 'claude-code', model }, { model })).status, 'invalid');
+  if (expectedClaude) {
+    const selected = await verifyClient({ schema: REQUEST, client: 'claude-code' }, { model });
+    refused(selected, expectedClaude);
+    assert.equal(selected.client.requestedModel, model);
+    assert.equal((await verifyClient({ schema: REQUEST, client: 'claude-code' })).client.requestedModel, undefined);
+  }
+});
+
 function run(args, root) {
   return spawnSync(process.execPath, [cli, 'verify-client', ...args], { cwd: root, encoding: 'utf8',
     env: { ...process.env, HOME: root, USERPROFILE: root }, windowsHide: true, timeout: 60_000 });

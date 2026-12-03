@@ -15,7 +15,7 @@ const claudeSignIn = 'Start a fresh Claude sign-in on the machine or guest runni
 const usage = 'aih verify-client <tool> [--configuration <request-json-file>]\n' +
   '  [--host-bindings <host-json-file>] [--sandbox-root <absolute-path>]\n' +
   '  [--budget-ms <1000..600000>] [--max-turns <total-turns>]\n' +
-  '  [--max-estimated-cost-usd <total-usd>] [--candidate-smoke] [--json]\n' +
+  '  [--max-estimated-cost-usd <total-usd>] [--model <claude-model-id>] [--candidate-smoke] [--json]\n' +
   'The tool is a registry id or alias. Both finite limits are required to launch. Estimated cost can exceed the threshold and differ from actual charges.\n' +
   `${claudeSignIn}\n`;
 const examples = 'Examples:\n  aih verify-client claude-code --json\n' +
@@ -43,6 +43,9 @@ function emit(result: NativeVerificationResult010, json: boolean): void {
     : `Native verification: ${result.status}${result.completion ? `/${result.completion}` : ''}/${result.verdict}`,
   `Tool: ${result.client.id ?? 'unknown'}; proof scope: ${result.proofScope}; admission: ${result.admission}`,
   `Isolation: ${result.security.sandbox.level}; host secrets: ${result.security.hostSecretIsolation.outcome}`];
+  if (result.client.requestedModel) lines.push(`Requested Claude model ${result.client.requestedModel}`);
+  for (const session of result.sessions) if (session.observedModel)
+    lines.push(`Session ${session.index} observed Claude model ${session.observedModel}`);
   const stages = [...result.stages, ...result.sessions.flatMap(session => session.stages)];
   for (const stage of stages)
     lines.push(`${stage.id}${stage.session === null ? '' : ` (session ${stage.session})`}: ${stage.outcome}/${stage.reason}`);
@@ -67,7 +70,7 @@ export async function run(argv: string[], signal: AbortSignal): Promise<void> {
     const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, strict: true, tokens: true,
       options: { configuration: { type: 'string' }, 'host-bindings': { type: 'string' },
         'sandbox-root': { type: 'string' }, 'budget-ms': { type: 'string' }, 'max-turns': { type: 'string' }, 'max-estimated-cost-usd': { type: 'string' },
-        'candidate-smoke': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
+        model: { type: 'string' }, 'candidate-smoke': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
     json = values.json ?? false;
     const names = tokens.filter(token => token.kind === 'option').map(token => token.name);
     if (new Set(names).size !== names.length) throw new Error('duplicate flag');
@@ -81,6 +84,7 @@ export async function run(argv: string[], signal: AbortSignal): Promise<void> {
     const tool = findTool(positionals[0])?.tool.id ?? positionals[0]!;
     let request: Record<string, unknown> = { schema: NATIVE_VERIFICATION_REQUEST, client: tool };
     if (values['candidate-smoke']) controls.admission = 'candidate-smoke';
+    if (values.model !== undefined) controls.model = values.model;
     if (values['sandbox-root'] !== undefined) controls.sandboxRoot = values['sandbox-root'];
     if (values['budget-ms'] !== undefined) {
       controls.budgetMs = /^[0-9]+$/.test(values['budget-ms']) ? Number(values['budget-ms']) : NaN;

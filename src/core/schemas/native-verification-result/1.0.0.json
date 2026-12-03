@@ -42,7 +42,8 @@
       "required": ["id","observedVersion"],
       "properties": {
         "id": {"oneOf":[{"$ref":"#/$defs/clientId"},{"type":"null"}]},
-        "observedVersion": {"oneOf":[{"$ref":"#/$defs/safeToken"},{"type":"null"}]}
+        "observedVersion": {"oneOf":[{"$ref":"#/$defs/safeToken"},{"type":"null"}]},
+        "requestedModel": {"$ref":"#/$defs/claudeModelId"}
       }
     },
     "adapter": {
@@ -150,6 +151,7 @@
     }
   },
   "$defs": {
+    "claudeModelId": {"type":"string","maxLength":96,"pattern":"^claude-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9]+(?![\\s\\S])"},
     "nativeId": {"type":"string","pattern":"^[a-z0-9][a-z0-9._-]{0,127}$"},
     "sha256": {"type":"string","pattern":"^[a-f0-9]{64}$"},
     "clientId": {"enum":["claude","codex","cursor","gemini","copilot","windsurf","opencode","kimi","kiro","antigravity","zed"]},
@@ -168,6 +170,8 @@
         "turn-limit-exhausted",
         "estimated-cost-limit-exhausted",
         "usage-unavailable",
+        "model-mismatch",
+        "model-unobservable",
         "path-invalid",
         "binding-invalid",
         "strict-json",
@@ -292,6 +296,7 @@
           "properties": {"pid":{"type":"integer","minimum":1},"clientSessionId":{"oneOf":[{"$ref":"#/$defs/sessionId"},{"type":"null"}]}}
         },
         "launchArgvDigest": {"$ref":"#/$defs/sha256"},
+        "observedModel": {"$ref":"#/$defs/claudeModelId"},
         "stagedConfigurationDigest": {"$ref":"#/$defs/sha256"},
         "challengeSha256": {"$ref":"#/$defs/sha256"},
         "limits": {"type":"object","additionalProperties":false,"required":["maxTurns","maxEstimatedCostUsd"],"properties":{"maxTurns":{"type":"integer","minimum":1,"maximum":9007199254740991},"maxEstimatedCostUsd":{"type":"number","exclusiveMinimum":0,"maximum":9007199254740991}}},
@@ -321,6 +326,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties":{"verdict":{"const":"verified"},"client":{"type":"object","required":["requestedModel"],"properties":{"requestedModel":{}}}}},
+      "then": {"properties":{"sessions":{"type":"array","items":{"type":"object","required":["observedModel"],"properties":{"observedModel":{}}}}}}
+    },
     {
       "if": {"properties":{"verdict":{"const":"verified"}},"required":["verdict"]},
       "then": {

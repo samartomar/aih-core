@@ -383,8 +383,8 @@ function createNativeRuntime(module, dependencies) {
       if (input.definition.state === 'admitted' && !isActiveNativeAdmission(input.definition))
         return { outcome: 'unsupported', reason: 'cell-not-admitted' };
       let sessionArgv;
-      try { sessionArgv = claudeSessionArgv(input.definition.sessionArgv, input.limits); }
-      catch { return { outcome: 'unavailable', reason: 'finite-limits-required' }; }
+      try { sessionArgv = claudeSessionArgv(input.definition.sessionArgv, input.limits, input.model); }
+      catch (error) { return { outcome: 'unavailable', reason: error.message === 'model-unobservable' ? error.message : 'finite-limits-required' }; }
       if (!adapters.has(input.definition.parserId) || !identitiesSupported.has(input.definition.identityAdapterId) || input.definition.client !== "claude") return { outcome: "unsupported", reason: "client-unsupported" };
       if (runtime.nativeManagedRestriction?.(input.definition)) return { outcome: "restricted", reason: "managed-restriction" };
       const linux = linuxVendor(input.definition);
@@ -540,7 +540,7 @@ function createNativeRuntime(module, dependencies) {
         }
         checkTime(input);
         const challenge = channel.challenge;
-        const options = module.claudeStreamOptions(resolved, challenge);
+        const options = { ...module.claudeStreamOptions(resolved, challenge), ...(input.model ? { expectedModel: input.model } : {}) };
         const parsers = input.material.instructions.map((value) => module.createClaudeStreamParser({ ...options, markerSha256: value.markerSha256 }));
         const launchedAtMs = Date.now();
         diagnosticsSnapshot = () => ({ collector: telemetryFinal?.stats ?? collector.snapshot({ launchedAtMs, closedAtMs: Date.now() }).stats,
@@ -578,6 +578,7 @@ function createNativeRuntime(module, dependencies) {
               (unreliableResult ? 'usage-unavailable' : stream.resultLimitReason) ?? (streams.some(value => value.status === "limit-exceeded") || stream.status === "limit-exceeded" || evidence?.violation === "limit-exceeded" || telemetryResult.reason === "limit-exceeded" ? "limit-exceeded" : stream.status === "malformed" ? "session-identity-unobservable" : undefined);
             const observation = {
               usage: reliableUsage,
+              ...(input.model ? { modelObservation: stream.modelObservation } : {}),
               sessionId: stream.sessionIdConsistent ? stream.sessionId : null,
               resumed: false,
               loading: row("loading-mode")?.outcome === "passed" ? "observed" : row("loading-mode")?.reason === "configuration-not-loaded" ? "not-loaded" : "unobservable",
@@ -702,6 +703,7 @@ function createNativeRuntime(module, dependencies) {
           }
           const observed = snapshot();
           if (observed.restrictions === 'managed') void stop('managed-restriction');
+          else if (observed.modelObservation === 'mismatch') void stop('model-mismatch');
           else if (observed.sessionId && observed.authentication === 'conflict') void stop('identity-conflict');
           else if (observed.failure) void stop(observed.failure.reason);
         }, 20);

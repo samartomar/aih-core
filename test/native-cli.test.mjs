@@ -35,6 +35,7 @@ test('verify-client help describes explicit bounded native verification', () => 
   assert.match(output.stdout, /--candidate-smoke/);
   assert.match(output.stdout, /--max-turns/);
   assert.match(output.stdout, /--max-estimated-cost-usd/);
+  assert.match(output.stdout, /--model <claude-model-id>/);
   assert.match(output.stdout, /Start a fresh Claude sign-in on the machine or guest running the check\./);
   assert.match(output.stdout, /claude auth login with CLAUDE_CONFIG_DIR set to the sign-in directory/);
   const example = output.stdout.split(/\r?\n/).find(line => line.includes('aih verify-client claude-code --candidate-smoke'));
@@ -50,7 +51,8 @@ test('native CLI rejects duplicate, unknown and effect flags with full safe resu
       ['--budget-ms=1e3'], ['--budget-ms=-1'], ['--candidate-smoke=false'],
       ['--max-turns=2'], ['--max-estimated-cost-usd=1'], ['--max-turns=1','--max-estimated-cost-usd=1'],
       ['--max-turns=2','--max-estimated-cost-usd=0'], ['--max-turns=2','--max-estimated-cost-usd=NaN'],
-      ['--max-turns=2','--max-estimated-cost-usd=-1'], ['--max-turns=2','--max-turns=2','--max-estimated-cost-usd=1']])
+      ['--max-turns=2','--max-estimated-cost-usd=-1'], ['--max-turns=2','--max-turns=2','--max-estimated-cost-usd=1'],
+      ['--model=opus'], ['--model=claude-opus-5-5','--model=claude-opus-5-5']])
       invalid(run(['verify-client', 'claude-code', ...flags, ...(flags.includes('--json') ? [] : ['--json'])], root));
     assert.deepEqual(readdirSync(root), []);
   } finally { rmSync(root, { recursive: true, force: true }); }

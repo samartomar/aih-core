@@ -96,8 +96,9 @@ await check('aih verify-client takes a registry id or alias and exits 2 for refu
   const unknown = aih(['verify-client', 'no-such-tool', '--json']);
   assert.equal(unknown.code, 2); refused(unknown.result, 'tool-unknown');
   if (claudeRefusal) for (const name of ['claude', 'claude-code']) {
-    const output = aih(['verify-client', name, '--json']);
+    const output = aih(['verify-client', name, '--model', 'claude-opus-5-5', '--json']);
     assert.equal(output.code, 2, output.stderr); refused(output.result, claudeRefusal); assert.equal(output.result.client.id, 'claude-code');
+    assert.equal(output.result.client.requestedModel, 'claude-opus-5-5');
   }
   const invalid = aih(['verify-client', 'claude-code', '--max-turns=1', '--json']);
   assert.equal(invalid.code, 2); assert.equal(invalid.result.status, 'invalid');

@@ -15,15 +15,19 @@ export const nativeErrorClasses = Object.freeze({
 });
 
 const SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// Only these numeric arguments are derived from caller-selected limits. No argv override is admitted.
-export function claudeSessionArgv(base, limits) {
+// Only the bounded limits and an optional full model ID are derived from the request.
+export function claudeSessionArgv(base, limits, model) {
   if (!isRecord(limits) || Object.keys(limits).length !== 2 ||
       !Number.isSafeInteger(limits.maxTurns) || limits.maxTurns < 1 ||
       typeof limits.maxEstimatedCostUsd !== 'number' || !Number.isFinite(limits.maxEstimatedCostUsd) ||
       limits.maxEstimatedCostUsd <= 0 || limits.maxEstimatedCostUsd > Number.MAX_SAFE_INTEGER ||
       !Array.isArray(base) || base.some(arg => typeof arg !== 'string' ||
         ['--max-turns', '--max-budget-usd'].includes(arg.split('=')[0]))) throw Error('finite-limits-invalid');
-  return [...base, '--max-turns', String(limits.maxTurns), '--max-budget-usd', String(limits.maxEstimatedCostUsd)];
+  if (model !== undefined && (typeof model !== 'string' || model.length > 96 ||
+      !/^claude-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9]+(?![\s\S])/.test(model) || base.some(arg => arg.split('=')[0] === '--model')))
+    throw Error('model-unobservable');
+  return [...base, '--max-turns', String(limits.maxTurns), '--max-budget-usd', String(limits.maxEstimatedCostUsd),
+    ...(model === undefined ? [] : ['--model', model])];
 }
 const SERVER_STATUSES = ['connected', 'pending', 'failed', 'needs-auth', 'disabled'];
 const textOf = content => typeof content === 'string' ? [content]
@@ -48,7 +52,7 @@ const classifyError = value => {
     ...textOf(message.content), ...(Array.isArray(value.errors) ? value.errors : [])].filter(text => typeof text === 'string'));
 };
 
-export function createClaudeStreamParser({ serverName, attestTool, queryTool, expectedAnswer, markerSha256, challenge,
+export function createClaudeStreamParser({ serverName, attestTool, queryTool, expectedAnswer, markerSha256, challenge, expectedModel,
   maxBytes = nativeBounds.childOutputBytes, maxRecordBytes = nativeBounds.childRecordBytes }) {
   const prefix = `mcp__${serverName}__`;
   const expectedAnswerSha256 = sha256(expectedAnswer);
@@ -59,6 +63,12 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
   const calls = new Map();
   let pending = '';
   const stop = status => { if (state.status === 'ok') state.status = status; };
+  let modelMatched = false, modelMismatch = false;
+  const observeModel = (model, provider) => {
+    if (model === undefined || provider && model === '<synthetic>') return;
+    if (model !== expectedModel) modelMismatch = true;
+    else if (provider) modelMatched = true;
+  };
 
   const record = value => {
     state.records += 1;
@@ -76,6 +86,8 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
     if (value.type === 'system' && value.subtype === 'init') {
       state.initSeen = true;
       state.sessionId = typeof value.session_id === 'string' && SESSION_RE.test(value.session_id) ? value.session_id : null;
+      // Init can contradict the selection. Only provider responses can establish a match.
+      if (expectedModel && state.sessionId) observeModel(value.model, false);
       if (typeof value.permissionMode === 'string') state.permissionMode = value.permissionMode.slice(0, 64);
       if (Array.isArray(value.mcp_servers)) {
         const entry = value.mcp_servers.find(item => isRecord(item) && item.name === serverName);
@@ -92,6 +104,8 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
         state.builtin = [...names].filter(name => !name.startsWith('mcp__')).slice(0, 64).map(name => name.slice(0, 64));
       }
     } else if (value.type === 'assistant' && isRecord(value.message) && Array.isArray(value.message.content)) {
+      if (expectedModel && state.sessionId && value.session_id === state.sessionId && !errorMessage)
+        observeModel(value.message.model, true);
       for (const block of value.message.content) {
         if (!isRecord(block) || block.type !== 'tool_use' || typeof block.id !== 'string' || typeof block.name !== 'string') continue;
         if (block.name === prefix + attestTool) calls.set(block.id, { role: 'attest' });
@@ -129,6 +143,12 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
       state.resultSeen = true;
       state.resultSubtype = typeof value.subtype === 'string' ? value.subtype.slice(0, 64) : null;
       state.resultIsError = typeof value.is_error === 'boolean' ? value.is_error : null;
+      if (expectedModel && state.sessionId && value.session_id === state.sessionId && value.subtype === 'success' && value.is_error === false && isRecord(value.modelUsage)) {
+        for (const [model, usage] of Object.entries(value.modelUsage)) {
+          // A key alone can describe a configured model. Positive output use supplies independent evidence.
+          observeModel(model, isRecord(usage) && Number.isSafeInteger(usage.outputTokens) && usage.outputTokens > 0);
+        }
+      }
       if (value.subtype === 'error_max_turns') state.resultLimitReason ??= 'turn-limit-exhausted';
       if (value.subtype === 'error_max_budget_usd') state.resultLimitReason ??= 'estimated-cost-limit-exhausted';
       if (Number.isSafeInteger(value.num_turns) && value.num_turns >= 0 &&
@@ -158,6 +178,8 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
     attestationReturned: state.attestationReturned, answerReturned: state.answerReturned, answerSha256: state.answerSha256,
     resultSeen: state.resultSeen, resultSubtype: state.resultSubtype, resultIsError: state.resultIsError, errorClass: state.errorClass,
     resultLimitReason: state.resultLimitReason,
+    ...(expectedModel ? { modelObservation: modelMismatch ? 'mismatch' : finalized && modelMatched && state.status === 'ok' &&
+      state.resultCount === 1 && !state.usageAmbiguous && [...state.ids].every(id => id === state.sessionId) ? 'matched' : 'unobservable' } : {}),
     resultUsageInvalid: state.resultSeen && (state.status !== 'ok' || state.usageAmbiguous || state.usage === null),
     usage: finalized && state.status === 'ok' && state.resultCount === 1 && !state.usageAmbiguous &&
       [...state.ids].every(id => id === state.sessionId) ? state.usage : null,

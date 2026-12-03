@@ -21,6 +21,7 @@ export interface NativeVerificationControls {
   /** Whole-attempt totals. Both are required to launch; estimated USD can overshoot. */
   maxTurns?: number;
   maxEstimatedCostUsd?: number;
+  model?: string;
   sandboxRoot?: string;
   admission?: 'admitted' | 'candidate-smoke';
   testIdentity?: { adapterId: 'claude-oauth-otel.v1'; provisionedRoot: string; manifestSha256: string;
@@ -75,6 +76,8 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
     host = validateNativeControls(controls, selected as unknown as Record<string, unknown>);
   } catch (error) { return invalidNativeResult([nativeDiagnostic(error instanceof NativeStop ? error.reason : 'strict-json')], request, controls); }
   const result = emptyNativeResult(selected, host); result.status = 'incomplete';
+  const model = host.model ?? selected.model;
+  if (model !== undefined) result.client.requestedModel = model;
   const maxTurns = host.maxTurns ?? selected.maxTurns;
   const maxEstimatedCostUsd = host.maxEstimatedCostUsd ?? selected.maxEstimatedCostUsd;
   const finiteLimits = maxTurns !== undefined && maxEstimatedCostUsd !== undefined
@@ -232,6 +235,7 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
       const queryArguments = material.server.challenge.mode === 'argument' ? { ...material.server.queryArguments, [material.server.challenge.field]: challenge } : material.server.queryArguments;
       const sessionDeadline = index === 1 ? performance.now() + Math.max(0, deadline - performance.now()) / 2 : deadline;
       const launched = await runtime.startNativeSession({ definition, pin, identity, cell, material, guardrails: effectiveGuardrails.files, index, challenge, deadline: sessionDeadline, limits: sessionLimits,
+        ...(model === undefined ? {} : { model }),
         signal: host.signal, environment: environment(cell, pin.executable, pin.runtime.map(value => value.path)),
         prompt: `Perform explicit native verification. Attest the initially loaded instructions with the session challenge ${challenge}. Discover the configured server tools and call ${material.server.queryTool} with ${canonicalJson(queryArguments)}. Return the exact server answer.` });
       if ('outcome' in launched && !launched.partial) {

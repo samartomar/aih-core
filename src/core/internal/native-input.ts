@@ -4,6 +4,7 @@ import { canonicalJson } from './canonical.js';
 import { assertStrictJsonValueV1, jsonOwnEntriesV1 } from './strict-json.js';
 import type { Diagnostic } from '../types.js';
 import type { NativeVerificationControls } from '../native-verification.js';
+import { validClaudeModelId } from '../native-contracts.js';
 
 const id = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const hash = /^[a-f0-9]{64}$/;
@@ -15,6 +16,7 @@ export const nativeReasons = new Set(['schema-id', 'request-field', 'controls-fi
   'configuration-not-loaded', 'managed-restriction', 'guardrail-path-conflict', 'restriction-unobservable', 'identity-session-mismatch', 'identity-conflict', 'tools-not-discovered',
   'server-evidence-unavailable', 'instructions-not-loaded', 'instruction-attestation-unobservable', 'instruction-attestation-mismatch', 'instruction-source-ambiguous',
   'query-challenge-mismatch', 'query-answer-mismatch', 'configuration-changed', 'isolation-unobserved', 'isolation-violated', 'observed', 'before-session-2', 'after-session-2',
+  'model-mismatch', 'model-unobservable',
   'cancelled', 'budget-exhausted', 'limit-exceeded', 'native-internal', 'not-run-after-failure', 'not-run-after-restriction', 'not-run-after-unavailable', 'termination-unresolved', 'cleanup-unresolved', 'wsl-interop-fixed-binary']);
 export class NativeStop extends Error {
   constructor(readonly reason: string, readonly outcome: 'failed' | 'unsupported' | 'unavailable' | 'restricted' = 'unavailable',
@@ -97,7 +99,9 @@ export function validateNativeControls(value: unknown, request: Record<string, u
     }
     assertStrictJsonValueV1(json, 'native controls');
     if (Buffer.byteLength(canonicalJson(json)) > 65536) throw new NativeStop('strict-json');
-    const controls = closed(json, ['budgetMs', 'maxTurns', 'maxEstimatedCostUsd', 'sandboxRoot', 'admission', 'testIdentity', 'configurationSources'], 'controls-field');
+    const controls = closed(json, ['budgetMs', 'maxTurns', 'maxEstimatedCostUsd', 'model', 'sandboxRoot', 'admission', 'testIdentity', 'configurationSources'], 'controls-field');
+    if (Object.hasOwn(controls, 'model') && (!validClaudeModelId(controls.model) || Object.hasOwn(request, 'model')))
+      throw new NativeStop('controls-field');
     if (Object.hasOwn(controls, 'budgetMs') && !(length(controls.budgetMs, 600000) && Number(controls.budgetMs) >= 1000)) throw new NativeStop('budget-invalid');
     for (const key of ['maxTurns', 'maxEstimatedCostUsd']) {
       if (Object.hasOwn(controls, key) && Object.hasOwn(request, key)) throw new NativeStop('finite-limits-invalid');

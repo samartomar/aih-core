@@ -7,6 +7,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { verifyNative } from '../dist/core/native-verification.js';
+import { validateFormat } from '../dist/core/contracts.js';
 import { nativeProbeGuidance } from '../dist/core/internal/native-input.js';
 // The retained 1.0.0 request path behind verifyClient, reached through the internal verifier.
 const verifyNativeClient = (request, controls) => verifyNative(request, controls, { bundleSchema: 'urn:aihq:core:native-verification-bundle:1.0.0' });
@@ -44,6 +45,29 @@ test('fixed session allocations reserve half and debit reliable total usage with
   assert.equal(overshoot.sessions[1].limits.maxEstimatedCostUsd, 0.5);
   assert.equal(overshoot.limits.finite.estimatedCostUsd, 1.625);
   assert.deepEqual(validateNativeVerificationResult(overshoot).diagnostics, []);
+});
+
+test('explicit model verification requires matching evidence in both sessions and a valid public receipt', async t => {
+  const model = 'claude-opus-5-5';
+  const passed = await controlled(t, 'model-matched', { model });
+  assert.equal(passed.verdict, 'verified');
+  assert.equal(passed.client.requestedModel, model);
+  assert.deepEqual(passed.sessions.map(session => session.observedModel), [model, model]);
+  const receipt = { ...passed, schema: 'urn:aihq:core:native-verification-result:0.1.0', status: 'ok', completion: passed.status,
+    client: { ...passed.client, id: 'claude-code' } };
+  assert.equal(validateFormat(receipt).status, 'ok');
+  const missing = structuredClone(receipt); delete missing.sessions[1].observedModel;
+  assert.equal(validateFormat(missing).status, 'invalid');
+  const mixed = structuredClone(receipt); mixed.sessions[1].observedModel = 'claude-sonnet-5';
+  assert.equal(validateFormat(mixed).status, 'invalid');
+  for (const [scenario, reason, verdict] of [['model-mismatch', 'model-mismatch', 'failed'], ['model-unobservable', 'model-unobservable', 'unverified']]) {
+    const stopped = await controlled(t, scenario, { model });
+    assert.equal(stopped.verdict, verdict);
+    assert.equal(stopped.sessions.length, 1);
+    assert.equal(stopped.sessions[0].observedModel, undefined);
+    assert.ok(stopped.sessions[0].stages.some(stage => stage.id === 'provider-authentication' && stage.reason === reason));
+    assert.deepEqual(validateNativeVerificationResult(stopped).diagnostics, []);
+  }
 });
 for (const [scenario, reason, sessions] of [
   ['usage-missing','usage-unavailable',1], ['usage-missing-second','usage-unavailable',2],
@@ -259,9 +283,11 @@ const childScript = ${JSON.stringify(`let raw='';process.stdin.setEncoding('utf8
 export async function startNativeSession(input){
   if(scenario==='pre-client-cleanup-unresolved')return {outcome:'unavailable',reason:'server-evidence-unavailable',cleanup:{confirmed:false,survivors:[{pid:65000,role:'helper'}]},cleanupStartedAt:performance.now()};
   if(scenario==='spawn-rejected')return {outcome:'unavailable',reason:'session-launch-failed'};
+  if(scenario.startsWith('model-')&&input.model!=='claude-opus-5-5')throw Error('The exact selected model must reach every launch');
   const child=spawn(process.execPath,['-e',childScript],{cwd:input.cell.project,env:input.environment,stdio:['pipe','pipe','pipe'],windowsHide:true});
   const observations={sessionId:scenario==='reused'?'controlled-session':'controlled-session-'+input.index,resumed:false,loading:'observed',restrictions:scenario==='managed'?'managed':'observed',authentication:scenario==='identity-conflict'?'conflict':'matched',discovery:{complete:true,clientTools:['attest','query'],serverList:true},instructions:{nativeSha256:[],attestations:[{markerSha256:scenario==='bad-attestation'?hash('wrong'):marker,challengeMatched:true,clientReceipt:true}],rejected:false,alternateRead:scenario==='later-read'},query:{correlated:true,challengeMatched:!scenario.startsWith('bad-challenge'),resultSha256:scenario.startsWith('bad-query')?hash('wrong'):expectedResultSha256,answerSha256:hash('leaf'),rejectedCalls:scenario==='early-query'||scenario.endsWith('-refused')},isolation:scenario==='hygiene'?'unobservable':'observed',serverPeerBound:true,usage:{turns:2,estimatedCostUsd:0.125},counts:{observedBytes:0,telemetryEvents:1,rpcMessages:3}};
   if(scenario==='usage-missing'||scenario==='usage-missing-second'&&input.index===2)observations.usage=null;
+  if(scenario.startsWith('model-'))observations.modelObservation=scenario.slice(6);
   if(scenario==='cost-depleted')observations.usage.estimatedCostUsd=2;
   if(scenario==='cost-overshoot'&&input.index===1)observations.usage.estimatedCostUsd=1.5;
   if(scenario==='turn-depleted')observations.usage.turns=20;

@@ -18,6 +18,7 @@ export interface NativeTreeFile { root: 'home' | 'project'; path: string; member
 export interface NativeVerificationRequest {
   schema: 'urn:aihq:core:native-verification-request:1.0.0';
   client: NativeClientId;
+  model?: string;
   /** Explicit whole-attempt totals; no default spend or turn allowance. */
   maxTurns?: number;
   maxEstimatedCostUsd?: number;
@@ -58,14 +59,14 @@ export interface NativeVerificationResult {
   verdict: 'verified' | 'failed' | 'unverified';
   proofScope: 'bundled-mechanism' | 'test-configuration' | 'production-configuration' | 'none';
   admission: 'admitted' | 'candidate-smoke';
-  client: { id: NativeClientId | null; observedVersion: string | null };
+  client: { id: NativeClientId | null; observedVersion: string | null; requestedModel?: string };
   adapter: { id: string; sha256: Sha256 } | null;
   platform: { os: 'win32' | 'linux' | 'darwin' | 'unsupported'; arch: string; osRelease: string;
     execution: 'native' | 'wsl2' };
   content: { bundleId: string; manifestSha256: Sha256; archiveSha256: Sha256 | null;
     outputTreeSha256: Sha256; guardrailsSha256: Sha256; stagedConfigurationDigest: Sha256 } | null;
   sessions: { index: 1 | 2; process: { pid: number; clientSessionId: string | null };
-    launchArgvDigest: Sha256; stagedConfigurationDigest: Sha256;
+    launchArgvDigest: Sha256; stagedConfigurationDigest: Sha256; observedModel?: string;
     challengeSha256: Sha256; stages: NativeStage[];
     limits?: { maxTurns: number; maxEstimatedCostUsd: number };
     usage?: { turns: number; estimatedCostUsd: number } | null }[];
@@ -87,6 +88,25 @@ export interface NativeVerificationResult {
 const REQUEST_SCHEMA_ID = 'urn:aihq:core:native-verification-request:1.0.0';
 const RESULT_SCHEMA_ID = 'urn:aihq:core:native-verification-result:1.0.0';
 const BUNDLE_SCHEMA_ID = 'urn:aihq:core:native-verification-bundle:1.0.0';
+
+const modelFormat = requestSchema.properties.model;
+const modelPattern = new RegExp(modelFormat.pattern);
+export const validClaudeModelId = (value: unknown): value is string =>
+  typeof value === 'string' && value.length <= modelFormat.maxLength && modelPattern.test(value);
+
+/** A recorded model claim belongs to an explicit selection and a passed, same-session provider check. */
+export function nativeModelEvidenceProblem(result: Pick<NativeVerificationResult, 'sessions' | 'verdict'> & {
+  client: Pick<NativeVerificationResult['client'], 'requestedModel'>;
+}): string | undefined {
+  const requested = result.client.requestedModel;
+  for (const [index, session] of result.sessions.entries()) {
+    if (session.observedModel === undefined ? requested !== undefined && result.verdict === 'verified' :
+        session.observedModel !== requested || !session.process.clientSessionId ||
+        !session.stages.some(stage => stage.id === 'provider-authentication' && stage.outcome === 'passed'))
+      return `/sessions/${index}/observedModel`;
+  }
+  return undefined;
+}
 
 // Pure SHA-256 so portable validation can digest canonical JSON without a Node crypto import.
 const SHA256_K = new Uint32Array([
@@ -220,6 +240,8 @@ function bundleSemantics(document: NativeVerificationBundle): Diagnostic[] {
 function resultSemantics(document: NativeVerificationResult): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const invalid = (reason: string, path: string) => diagnostics.push(diagnostic('INPUT_INVALID', reason, path));
+  const modelProblem = nativeModelEvidenceProblem(document);
+  if (modelProblem) invalid('result-field', modelProblem);
   const rows = [...document.stages, ...document.sessions.flatMap(session => session.stages)];
   if (rows.some(stage => ['turn-limit-exhausted', 'estimated-cost-limit-exhausted', 'usage-unavailable'].includes(stage.reason)) &&
       !['incomplete', 'cancelled'].includes(document.status)) invalid('result-field', '/status');

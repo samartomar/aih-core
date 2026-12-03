@@ -1,6 +1,7 @@
 // The 0.1.0 format registry (contract 4, C47, C74): one schema per format, with one valid and one invalid fixture.
-// Append-only: a later slice adds its schema/fixture files and one entry to `entries`, nothing else.
+// Format entries pair schemas and fixtures. Evidence checks also enforce relationships between fields.
 // `@aihq/core/contracts` publishes it as `schemas`, and `validateFormat` reads any registered document.
+import { nativeModelEvidenceProblem } from '../native-contracts.js';
 import planRequestSchema from '../schemas/plan-request/0.1.0.json' with { type: 'json' };
 import planRequestValid from '../../fixtures/core/plan-request/0.1.0/accept.json' with { type: 'json' };
 import planRequestInvalid from '../../fixtures/core/plan-request/0.1.0/refuse.json' with { type: 'json' };
@@ -166,7 +167,13 @@ const pointer = (path: string, extra?: unknown): string =>
 /** Schema problems for one registered format; `undefined` when the document conforms. */
 export function schemaProblems(id: string, value: unknown): Problem[] | undefined {
   const check = checks.get(id)!();
-  if (check(value)) return undefined;
+  if (check(value)) {
+    if (id === nativeResultSchema.$id) {
+      const path = nativeModelEvidenceProblem(value as Parameters<typeof nativeModelEvidenceProblem>[0]);
+      if (path) return [{ path, reason: 'model-evidence', message: 'Observed model evidence must match the request and a passed provider check.' }];
+    }
+    return undefined;
+  }
   return (check.errors ?? []).slice(0, 64).map(error => ({
     path: error.keyword === 'additionalProperties' ? pointer(error.instancePath, error.params.additionalProperty) : error.instancePath,
     reason: error.keyword === 'additionalProperties' ? 'unknown-field' : error.keyword,

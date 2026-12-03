@@ -46,6 +46,29 @@ test('the owned Windows session launch and digest argv carry both finite limits'
   exit({code:0}); await handle.observations;
 });
 
+test('both owned session launches carry the selected Claude model without changing the finite limits', async t => {
+  const model = 'claude-opus-5-5';
+  for (const index of [1, 2]) {
+    const { handle, launchInput, exit } = await session(t, { model, index });
+    assert.deepEqual(launchInput().argv, ['--max-turns', '10', '--max-budget-usd', '1', '--model', model]);
+    assert.deepEqual(handle.argv, [process.execPath, ...launchInput().argv]);
+    exit({ code: 0 }); await handle.observations;
+  }
+});
+
+test('the owned session stops when the same-session response names another model', async t => {
+  const model = 'claude-opus-5-5';
+  const { handle, stdout, terminationCount } = await session(t, { model, realParser: true });
+  const sid = '11111111-1111-4111-8111-111111111111';
+  stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model }) + '\n');
+  stdout.write(JSON.stringify({ type: 'assistant', session_id: sid, message: { model: 'claude-sonnet-5', content: [] } }) + '\n');
+  const observed = await handle.observations;
+  assert.equal(observed.modelObservation, 'mismatch');
+  assert.equal(observed.failure.reason, 'model-mismatch');
+  assert.equal((await handle.cleanup({ deadline: performance.now() + 1000, graceMs: 0 })).confirmed, true);
+  assert.equal(terminationCount(), 1);
+});
+
 for(const [subtype,reason] of [['error_max_turns','turn-limit-exhausted'],['error_max_budget_usd','estimated-cost-limit-exhausted']])
   test(`the adapter classifies ${subtype} as an owned incomplete stop`,async t=>{
     const {handle,stdout,exit,terminationCount}=await session(t,{realParser:true});
@@ -156,7 +179,7 @@ test('the Linux branch delegates exactly the platform client pin shape', async (
 
 // This controlled helper seam never launches a client or authenticates a peer.
 // It checks when the adapter considers already-received proof complete.
-async function session(t, { query = 'answered', receipt = false, realParser = false, realCollector = false, index = 1, track, environmentProbe, reads, linuxGuardrails = false } = {}) {
+async function session(t, { query = 'answered', receipt = false, realParser = false, realCollector = false, index = 1, model, track, environmentProbe, reads, linuxGuardrails = false } = {}) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'aihq-adapter-')));
   const cell = { path: root, observations: join(root, 'observations'), home: join(root, 'home'), scratch: join(root, 'scratch'), project: join(root, 'project') };
   for (const directory of [cell.observations, cell.home, cell.scratch, cell.project]) mkdirSync(directory);
@@ -234,7 +257,7 @@ async function session(t, { query = 'answered', receipt = false, realParser = fa
     Object.assign(definition,{platform:{os:'linux',execution:'native'},lifecycleId:'linux-srt.v1',isolation:{mechanism:'vendor-runtime'}});
     assert.equal(await runtime.resolveNativeClient(definition,{deadline:performance.now()+5000,acquireCell:async()=>cell}),selectedPin);
   }
-  const handle = await runtime.startNativeSession({ definition, index, limits: {maxTurns:10,maxEstimatedCostUsd:1}, signal: controller.signal,
+  const handle = await runtime.startNativeSession({ definition, index, model, limits: {maxTurns:10,maxEstimatedCostUsd:1}, signal: controller.signal,
     deadline: performance.now() + 5000, prompt: 'controlled', challenge: 'a'.repeat(64), environment: {
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0', CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '',
       CLAUDE_CODE_DISABLE_FAST_MODE: 'false', MCP_CONNECTION_NONBLOCKING: 'true', mcp_connection_nonblocking: '1'

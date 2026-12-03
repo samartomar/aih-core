@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
-import { createClaudeStreamParser, buildClaudeEnvironment, claudePrompt, observeClaudeManagedSettings, claudeSessionsAreFresh, nativeErrorClasses }
+import { createClaudeStreamParser, buildClaudeEnvironment, claudePrompt, observeClaudeManagedSettings, claudeSessionsAreFresh, nativeErrorClasses, claudeSessionArgv }
   from '../../src/harness/native/claude.mjs';
 import { fixtureMarkerSha256 } from '../../src/harness/native/fixture-data.mjs';
 
@@ -34,6 +34,27 @@ const parse = (records, extra = options) => {
   parser.push(Buffer.from(records.map(line).join('')));
   return parser.finish();
 };
+
+test('the exact model launch option and same-session model evidence agree', () => {
+  const model = 'claude-opus-5-5';
+  const selected = { ...options, expectedModel: model };
+  const limits = { maxTurns: 1, maxEstimatedCostUsd: 0.25 };
+  assert.deepEqual(claudeSessionArgv(['-p'], limits, model), ['-p', '--max-turns', '1', '--max-budget-usd', '0.25', '--model', model]);
+  assert.deepEqual(claudeSessionArgv(['-p'], limits), ['-p', '--max-turns', '1', '--max-budget-usd', '0.25']);
+  assert.throws(() => claudeSessionArgv(['-p', '--model=opus'], limits, model));
+  const result = { ...done, num_turns: 1, total_cost_usd: 0.1 };
+  const matching = { type: 'assistant', session_id: SID, message: { model, content: [] } };
+  const different = { ...matching, message: { ...matching.message, model: 'unexpected-client-model-value' } };
+  assert.equal(parse([init({ model }), result], selected).modelObservation, 'unobservable');
+  assert.equal(parse([init({ model }), matching, result], selected).modelObservation, 'matched');
+  assert.equal(parse([init({ model }), { ...result, modelUsage: { [model]: {} } }], selected).modelObservation, 'unobservable');
+  assert.equal(parse([init({ model }), { ...result, modelUsage: { [model]: { outputTokens: 3 } } }], selected).modelObservation, 'matched');
+  assert.equal(parse([init({ model }), { ...matching, session_id: 'wrong' }, result], selected).modelObservation, 'unobservable');
+  const substituted = parse([init({ model }), matching, different, result], selected);
+  assert.equal(substituted.modelObservation, 'mismatch');
+  assert.equal(JSON.stringify(substituted).includes('unexpected-client-model-value'), false);
+  assert.equal(parse([init(), matching, result]).modelObservation, undefined);
+});
 
 test('client usage is final, session-bound and unavailable for ambiguous or interrupted results', () => {
   const usage = {...done,num_turns:3,total_cost_usd:0.125};

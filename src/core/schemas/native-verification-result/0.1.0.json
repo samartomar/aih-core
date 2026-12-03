@@ -100,6 +100,9 @@
         "observedVersion"
       ],
       "properties": {
+        "requestedModel": {
+          "$ref": "#/$defs/claudeModelId"
+        },
         "id": {
           "oneOf": [
             {
@@ -447,6 +450,11 @@
     }
   },
   "$defs": {
+    "claudeModelId": {
+      "type": "string",
+      "maxLength": 96,
+      "pattern": "^claude-[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9]+(?![\\s\\S])"
+    },
     "nativeId": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
@@ -484,6 +492,8 @@
         "turn-limit-exhausted",
         "estimated-cost-limit-exhausted",
         "usage-unavailable",
+        "model-mismatch",
+        "model-unobservable",
         "path-invalid",
         "binding-invalid",
         "strict-json",
@@ -708,6 +718,9 @@
         "launchArgvDigest": {
           "$ref": "#/$defs/sha256"
         },
+        "observedModel": {
+          "$ref": "#/$defs/claudeModelId"
+        },
         "stagedConfigurationDigest": {
           "$ref": "#/$defs/sha256"
         },
@@ -831,6 +844,10 @@
     }
   },
   "allOf": [
+    {
+      "if": { "properties": { "verdict": { "const": "verified" }, "client": { "type": "object", "required": ["requestedModel"], "properties": { "requestedModel": {} } } } },
+      "then": { "properties": { "sessions": { "type": "array", "items": { "type": "object", "required": ["observedModel"], "properties": { "observedModel": {} } } } } }
+    },
     {
       "if": {
         "properties": {
