@@ -165,7 +165,7 @@ function interruptWrite(target, phase) {
   return stopped.path;
 }
 
-for (const phase of ['before-file-identity', 'before-publication', 'after-publication']) test(`an interrupted file write ${phase} leaves no staged copy after a reviewed finish`, async () => {
+for (const phase of ['before-publication', 'after-publication']) test(`an interrupted file write ${phase} leaves no staged copy after a reviewed finish`, async () => {
   const target = project(`interrupted-${phase}`);
   const folder = join(target, 'notes');
   const member = join(folder, 'SKILL.md');
@@ -175,7 +175,7 @@ for (const phase of ['before-file-identity', 'before-publication', 'after-public
   const stage = interruptWrite(target, phase);
   const published = phase === 'after-publication';
   assert.equal(existsSync(member), published);
-  assert.equal(readFileSync(stage, 'utf8'), phase === 'before-file-identity' ? '' : FILES['SKILL.md']);
+  assert.equal(readFileSync(stage, 'utf8'), FILES['SKILL.md']);
   if (!published) assert.deepEqual((await row(target)).members, []);
   const publishedIdentity = published ? identity(member) : null;
 
@@ -198,6 +198,35 @@ test('a stop before the staging directory was recorded can only leave an empty d
   const notes = join(target, 'notes');
   assert.deepEqual(readdirSync(notes, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name).sort(), Object.keys(FILES).sort());
   assert.deepEqual(readdirSync(empty), [], 'a directory without an ownership record is left in place');
+});
+
+test('a stop before the staged file was recorded leaves its empty placeholder after a reviewed finish', async () => {
+  const target = project('before-file-identity');
+  const stage = interruptWrite(target, 'before-file-identity');
+  const placeholder = identity(stage);
+  assert.equal(readFileSync(stage, 'utf8'), '');
+  assert.deepEqual((await row(target)).members, []);
+  const { prepared, result } = await install(target);
+  assert.equal(prepared.review.operations.find(operation => operation.id === 'notes/skill').effects, 'create-file');
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.equal(readFileSync(join(target, 'notes', 'SKILL.md'), 'utf8'), FILES['SKILL.md']);
+  assert.equal(readFileSync(stage, 'utf8'), '');
+  assert.equal(identity(stage), placeholder);
+});
+
+test('a reviewed finish preserves an unknown empty file at the exact reserved staging path', async () => {
+  const target = project('unrecorded-empty-replacement');
+  const stage = interruptWrite(target, 'before-file-identity');
+  const original = identity(stage);
+  renameSync(stage, join(target, 'original-empty-file'));
+  writeFileSync(stage, '', { flag: 'wx' });
+  const unowned = identity(stage);
+  assert.notEqual(unowned, original);
+  const { result } = await install(target);
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.ok(existsSync(stage), 'recovery must preserve an empty file with no recorded identity');
+  assert.equal(readFileSync(stage, 'utf8'), '');
+  assert.equal(identity(stage), unowned);
 });
 
 test('a reviewed finish leaves an unowned replacement even when it uses the exact staged name and bytes', async () => {

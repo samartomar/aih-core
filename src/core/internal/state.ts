@@ -297,7 +297,7 @@ export function finishStagedWrites(roots: readonly string[]): void {
           pathPins(dirname(path));
           const folder = realpathSync.native(dirname(path));
           if (!containedPath(root, folder)) continue;
-          if (entry.stage) releaseRecordedStage(folder, basename(path), entry.stage, entry.identity, true);
+          if (entry.stage) releaseRecordedStage(folder, basename(path), entry.stage, entry.identity);
           else releaseStagedName(folder, basename(path), entry.identity!);
         } catch { /* Leave entries that cannot be proved to belong to the write. */ }
       }

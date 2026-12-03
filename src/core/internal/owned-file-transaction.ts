@@ -53,7 +53,7 @@ export function validStageDirectory(value: unknown): value is StageDirectory {
 }
 
 /** Remove only the exact staged name in a directory this write created. Never remove any other entry or the final name. */
-export function releaseRecordedStage(folder: string, final: string, stage: StageDirectory, identity?: string, recoverEmpty = false): void {
+export function releaseRecordedStage(folder: string, final: string, stage: StageDirectory, identity?: string): void {
   if (!validStageDirectory(stage) || !nativeRealpath || nativeRealpath(folder) !== folder) return;
   const directory = join(folder, stage.name);
   const stillOwned = () => {
@@ -64,15 +64,9 @@ export function releaseRecordedStage(folder: string, final: string, stage: Stage
   const temporary = join(directory, stage.file);
   const stats = lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
   if (stats) {
-    if (!stats.isFile() || stats.ino === 0n) return;
-    if (identity === undefined) {
-      // The stage directory was recorded before opening its reserved name. No bytes are written before the inode is recorded.
-      if (!recoverEmpty || stats.nlink !== 1n || stats.size !== 0n) return;
-    } else {
-      if (`${stats.dev}:${stats.ino}` !== identity) return;
-      if (stats.nlink !== 1n && (stats.nlink !== 2n || fileIdentity(join(folder, final)) !== identity)) return;
-    }
-    if (!stillOwned() || fileIdentity(temporary) !== `${stats.dev}:${stats.ino}`) return;
+    if (!stats.isFile() || stats.ino === 0n || `${stats.dev}:${stats.ino}` !== identity) return;
+    if (stats.nlink !== 1n && (stats.nlink !== 2n || fileIdentity(join(folder, final)) !== identity)) return;
+    if (!stillOwned() || fileIdentity(temporary) !== identity) return;
     unlinkSync(temporary);
   }
   if (stillOwned()) {
@@ -536,7 +530,7 @@ export class OwnedFileTransaction {
    */
   writeAtomic(path: string, contents: Buffer, mode: number, exclusive = false, staged?: (identity: string) => void,
     reserve?: (stage: StageDirectory) => void): void {
-    if (!validPath(path) || !Buffer.isBuffer(contents) || !validMode(mode)) {
+    if (!validPath(path) || !Buffer.isBuffer(contents) || !validMode(mode) || (reserve && !staged)) {
       throw new Error(`invalid ${this.policy.label} write`);
     }
     this.assertAction(path, "write");
@@ -557,6 +551,7 @@ export class OwnedFileTransaction {
     const name = stagedName();
     let stage: StageDirectory | undefined;
     let identity: string | undefined;
+    let recordedIdentity: string | undefined;
     let folder = directory;
     let temporary = join(folder, name);
     const assertStageDirectory = () => {
@@ -580,6 +575,7 @@ export class OwnedFileTransaction {
         const stats = fstatSync(file, { bigint: true });
         identity = `${stats.dev}:${stats.ino}`;
         if (staged) staged(identity);
+        if (stage) recordedIdentity = identity;
         writeFileSync(file, snapshot);
         fchmodSync(file, mode);
       } finally { closeSync(file); }
@@ -594,7 +590,7 @@ export class OwnedFileTransaction {
       if (exclusive) retryTransient(() => linkSync(temporary, target));
       else retryTransient(() => renameSync(temporary, target));
     } finally {
-      if (stage) releaseRecordedStage(directory, path.split("/").at(-1)!, stage, identity);
+      if (stage) releaseRecordedStage(directory, path.split("/").at(-1)!, stage, recordedIdentity);
       else if (identity !== undefined && identity === fileIdentity(temporary)) rmSync(temporary, { force: true });
     }
   }
