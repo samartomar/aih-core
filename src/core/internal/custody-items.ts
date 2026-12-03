@@ -11,6 +11,7 @@ import type { Claim, MemberDescriptor } from './recipe-lifecycle.js';
 import type { GitMaterialProvenance, InclusionOrigin, Json, SelectionMetadata } from '../types.js';
 import type { Owner } from './state.js';
 import { githubName } from './material-descriptors.js';
+import { validStageDirectory, type StageDirectory } from './owned-file-transaction.js';
 import type { PluginFacts, ProgramFacts, ScanFacts } from '../plan/types.js';
 export type { PluginFacts, ProgramFacts } from '../plan/types.js';
 
@@ -144,7 +145,7 @@ export interface CustodyItem extends ItemFacts {
  * A member a step is about to change: its custody once written (`null` when the step removes it), and for a write the
  * identity (device and inode) of the very file Apply publishes, so no later copy of the same bytes can stand in for it.
  */
-export interface PendingMember { key: string; descriptor: MemberDescriptor; owner: Owner | null; identity?: string; redactedPath?: string; preExisting?: { value: Json } }
+export interface PendingMember { key: string; descriptor: MemberDescriptor; owner: Owner | null; identity?: string; stage?: StageDirectory; redactedPath?: string; preExisting?: { value: Json } }
 /** An interrupted install counts as a claim of its selection, also before it wrote a member. */
 export const interruptedClaim = (item: Pick<CustodyItem, 'managementId' | 'scope'>): Claim =>
   ({ managementId: item.managementId, scope: item.scope, sets: [], requires: [] });
@@ -455,8 +456,9 @@ export function validItems(value: Custody, identity: (scope: 'project' | 'user',
         (item.lastRun.reason === undefined ? true : item.lastRun.outcome === 'failed' && text(item.lastRun.reason, 128)))) return false;
     // Pending members belong to an interrupted install; their owners are validated with the receipt's members.
     if (item.pending !== undefined && (item.installState !== 'interrupted' || !Array.isArray(item.pending) || item.pending.length === 0 || item.pending.length > 8192 ||
-        !item.pending.every(entry => exact(entry, ['key', 'descriptor', 'owner'], ['identity', 'redactedPath', 'preExisting']) && text(entry.key, 8192) &&
-          (entry.identity === undefined ? entry.owner === null : typeof entry.identity === 'string' && /^\d{1,40}:\d{1,40}$/.test(entry.identity)) &&
+        !item.pending.every(entry => exact(entry, ['key', 'descriptor', 'owner'], ['identity', 'stage', 'redactedPath', 'preExisting']) && text(entry.key, 8192) &&
+          (entry.stage === undefined || validStageDirectory(entry.stage)) &&
+          (entry.identity === undefined ? entry.owner === null || entry.stage !== undefined : typeof entry.identity === 'string' && /^\d{1,40}:\d{1,40}$/.test(entry.identity)) &&
           (entry.redactedPath === undefined || text(entry.redactedPath, 4096)) && (entry.preExisting === undefined || exact(entry.preExisting, ['value']))))) return false;
     if (!text(item.managementId, 128) || !['project', 'user'].includes(item.scope as string) || identity(item.scope as 'project' | 'user', item.managementId) !== id) return false;
     if (item.name !== null && !text(item.name, 512) || item.kind !== null && !KINDS.includes(item.kind as string) ||

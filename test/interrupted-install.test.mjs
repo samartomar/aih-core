@@ -1,12 +1,13 @@
-// Built-artifact coverage for what no public entry can reach deterministically: the instant between a file effect
-// and its custody write. The packed consumer test proves the public behaviour; these tests plant that crash state.
+// Built-artifact coverage for interruptions at a file effect, through Prepare and Apply. The packed consumer test
+// proves the public behaviour separately, using the installed package and a crash triggered by a recipe step.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { apply, listManagedSelections, prepare, prepareManagedRemoval } from '../dist/core/engine-api.js';
 import { readReceipt as storedRecord, recordOf, receiptText } from './fixtures/ownership-receipt.mjs';
 
@@ -149,6 +150,70 @@ test('a crash between publishing a new file and removing its staged name is fini
   }
 });
 
+function interruptWrite(target, phase) {
+  const member = join(target, 'notes', 'SKILL.md');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/staged-install-host.mjs', import.meta.url)), member, phase,
+    JSON.stringify({ useCase: 'policy', policy: policy(false), target: { project: target } })],
+  { env, encoding: 'utf8', windowsHide: true, timeout: 60000 });
+  assert.ifError(child.error);
+  assert.ok(child.signal === 'SIGKILL' || process.platform === 'win32' && child.status !== 0, child.stderr);
+  assert.ok(child.stdout, child.stderr);
+  const stopped = JSON.parse(child.stdout);
+  assert.equal(stopped.phase, phase);
+  return stopped.path;
+}
+
+for (const phase of ['before-file-identity', 'before-publication', 'after-publication']) test(`an interrupted file write ${phase} leaves no staged copy after a reviewed finish`, async () => {
+  const target = project(`interrupted-${phase}`);
+  const folder = join(target, 'notes');
+  const member = join(folder, 'SKILL.md');
+  const userFile = '.aih-owned-file.4242.00000000-0000-4000-8000-000000000000.tmp';
+  mkdirSync(folder);
+  writeFileSync(join(folder, userFile), FILES['SKILL.md']);
+  const stage = interruptWrite(target, phase);
+  const published = phase === 'after-publication';
+  assert.equal(existsSync(member), published);
+  assert.equal(readFileSync(stage, 'utf8'), phase === 'before-file-identity' ? '' : FILES['SKILL.md']);
+  if (!published) assert.deepEqual((await row(target)).members, []);
+  const publishedIdentity = published ? identity(member) : null;
+
+  const { prepared, result } = await install(target);
+  assert.equal(prepared.review.operations.find(operation => operation.id === 'notes/skill').effects, published ? 'already-satisfied' : 'create-file');
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.deepEqual(readdirSync(folder).sort(), [...Object.keys(FILES), userFile].sort());
+  assert.equal(readFileSync(join(folder, userFile), 'utf8'), FILES['SKILL.md']);
+  assert.equal(readFileSync(member, 'utf8'), FILES['SKILL.md']);
+  if (published) assert.equal(identity(member), publishedIdentity);
+});
+
+test('a stop before the staging directory was recorded can only leave an empty directory', async () => {
+  const target = project('before-reservation');
+  const empty = interruptWrite(target, 'before-reservation');
+  assert.deepEqual(readdirSync(empty), []);
+  const { prepared, result } = await install(target);
+  assert.equal(prepared.review.operations.find(operation => operation.id === 'notes/skill').effects, 'create-file');
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  const notes = join(target, 'notes');
+  assert.deepEqual(readdirSync(notes, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name).sort(), Object.keys(FILES).sort());
+  assert.deepEqual(readdirSync(empty), [], 'a directory without an ownership record is left in place');
+});
+
+test('a reviewed finish leaves an unowned replacement even when it uses the exact staged name and bytes', async () => {
+  const target = project('staged-replacement');
+  const stage = interruptWrite(target, 'before-publication');
+  const moved = join(dirname(dirname(stage)), 'moved.md');
+  renameSync(stage, moved);
+  writeFileSync(stage, FILES['SKILL.md']);
+  const unowned = identity(stage);
+  const { result } = await install(target);
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.equal(readFileSync(stage, 'utf8'), FILES['SKILL.md']);
+  assert.equal(identity(stage), unowned);
+  assert.equal(readFileSync(moved, 'utf8'), FILES['SKILL.md']);
+});
+
 test('an interrupted user-scope install in Core content is found, settled, finished and removed', async () => {
   const target = project('user-scope');
   const ownership = join(state(), 'ownership');
@@ -204,7 +269,8 @@ test('an undescribed selection records no item facts, in the one receipt format'
   const document = { ...policy(false), schema: 'urn:aihq:core:execution-policy:1.3.0', selections: [bare] };
   const prepared = await prepare({ useCase: 'policy', policy: document, target: { project: target } }, { logging: 'off' });
   assert.equal(prepared.status, 'ready', JSON.stringify(prepared.diagnostics));
-  assert.equal((await apply(prepared.prepared, approve(prepared.review), { logging: 'off' })).completion, 'complete');
+  const result = await apply(prepared.prepared, approve(prepared.review), { logging: 'off' });
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
   const receipt = readReceipt(target);
   assert.equal(receipt.items, undefined);
   assert.equal(receipt.schema, 'urn:aihq:core:receipt:0.1.0');

@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync,
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, isAbsolute, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { OwnedFileTransaction, fileIdentity, releaseStagedName, type OwnedFileRead } from './owned-file-transaction.js';
+import { OwnedFileTransaction, fileIdentity, releaseRecordedStage, releaseStagedName, type OwnedFileRead } from './owned-file-transaction.js';
 import { assertStrictJsonValueV1, assertWellFormedNfcV1, parseStrictJsonObjectV1 } from './strict-json.js';
 import { fileTransaction, pathPins, pinsMatch, sha256, userHomeRoot, validSegment } from './host-files.js';
 import { validCreatedDirectories, type CreatedDirectory } from './created-directories.js';
@@ -60,7 +60,7 @@ export const STATE_FILE_BYTES = 1_048_576;
 /**
  * An ownership record (stored form) is at most 2 MiB. Each of a pick's files is one member, so the record grows with
  * tools × items × files. Core reads and strictly admits a record whole in each operation, and Apply rewrites, encodes
- * and checks it whole twice for every file it changes (write-ahead, then publish), so one Apply's time grows with the
+ * and checks it whole for each write-ahead and publication, so one Apply's time grows with the
  * square of the record's size; this bound keeps that bounded.
  */
 export const OWNERSHIP_RECORD_BYTES = 2 * 1_048_576;
@@ -276,24 +276,33 @@ export function inspectTarget(root: string, path: string): OwnedFileRead {
   return contentTransaction(root).inspect(path);
 }
 /**
- * Finish what a stopped run left halfway in each root: a member the receipt holds as pending with the identity of the
- * file Core staged keeps that file's staged name when the run ended between publishing and removing it
- * (`releaseStagedName`). That name is removed here, before anything reads the targets, through real folders inside
- * the root only. The receipt is not changed, and a root or member that can't be read is left as it is.
+ * Recover a stopped write before reading its target. New receipts identify the exact staging directory and filename
+ * even if publication never happened. Older receipts can only settle a proven pair of names for the published file.
+ * A live writer retains its stage, and custody still settles independently against the final name.
  */
 export function finishStagedWrites(roots: readonly string[]): void {
   let stored: ReturnType<typeof readOwnershipBatch>;
   // One batch, as the reads that follow: their protection checks are then already proven.
   try { stored = readOwnershipBatch(roots, false); } catch { return; }
-  for (const [root, { value }] of stored) for (const item of Object.values(value.items ?? {})) for (const entry of item.pending ?? []) {
-    if (!entry.owner || !entry.identity || entry.identity.endsWith(':0')) continue;
+  for (const [root, { value }] of stored) {
+    if (!Object.values(value.items ?? {}).some(item => item.pending?.some(entry => entry.stage || entry.identity))) continue;
+    let release: (() => void) | undefined;
     try {
-      const path = join(root, ...entry.descriptor.path.split('/'));
-      pathPins(dirname(path));
-      const folder = realpathSync.native(dirname(path));
-      if (!containedPath(root, folder)) continue;
-      releaseStagedName(folder, basename(path), entry.identity);
-    } catch { /* left for the person, as before */ }
+      release = lockTarget(root);
+      const current = readOwnership(root, false).value;
+      for (const item of Object.values(current.items ?? {})) for (const entry of item.pending ?? []) {
+        if (!entry.stage && (!entry.owner || !entry.identity || entry.identity.endsWith(':0'))) continue;
+        try {
+          const path = join(root, ...entry.descriptor.path.split('/'));
+          pathPins(dirname(path));
+          const folder = realpathSync.native(dirname(path));
+          if (!containedPath(root, folder)) continue;
+          if (entry.stage) releaseRecordedStage(folder, basename(path), entry.stage, entry.identity, true);
+          else releaseStagedName(folder, basename(path), entry.identity!);
+        } catch { /* Leave entries that cannot be proved to belong to the write. */ }
+      }
+    } catch { /* A live writer or an unverified receipt keeps the stage. */ }
+    finally { try { release?.(); } catch { /* The lock's own recovery handles an incomplete release. */ } }
   }
 }
 /**
