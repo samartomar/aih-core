@@ -1333,9 +1333,14 @@ framework selectors.
 
 Environment work takes the shared review and run: `prepare` returns `ready`, `partial`, `blocked`, `refused`, `invalid`
 or `unsupported-version`, the review is `urn:aihq:core:review:0.1.0` with `request` set to `repair`, `export` or
-`macos-session`, and `apply` returns `urn:aihq:core:run:0.1.0`. Each request is carried out by the retained repair,
-trust or session preparation below, so source, host, target and custody checks, restoration and managed removal are
-unchanged. Standalone repair takes no organization document.
+`macos-session`, and `apply` returns `urn:aihq:core:run:0.1.0`. The retained repair, trust and session preparations
+enforce the source, host, target and custody checks for managed changes and removal. Standalone repair takes no
+organization document.
+
+On Windows, shipped trust repairs record the prior user environment value and its registry type before changing it.
+A reviewed removal restores that value, or removes a value that was originally absent, after checking the current
+value and its type still match the repair. The removal preserves later edits. If an older repair has no recorded prior
+value, its removal review names the setting it leaves in place.
 
 ```js
 import { prepare, apply } from '@aihq/core';

@@ -14,6 +14,7 @@ import { pathPins, pinsMatch, projectRoot, sha256, validSegment } from './intern
 import { resolveExecutable, resolveLauncher, executableIdentityMatches } from './internal/approved-process.js';
 import { stateRoot, writeHistory } from './internal/state.js';
 import { readTrustCustody } from './internal/trust-custody.js';
+import { bindWindowsTrustRecipe } from './internal/windows-trust-environment.js';
 import { cloneJsonValueStructureV1 } from './internal/strict-json.js';
 import type { Diagnostic, ProcessInvocation, Recipe } from './types.js';
 import type { Authorization, HostControls, PreparationResult, PreparedHandle, PreparedReview, RunResult } from './host-types.js';
@@ -38,6 +39,7 @@ interface RepairState {
   helperSha256: string; targets: string[]; fingerprints: string[]; offlineVerification: readonly { target: string; operationId: string; checkId: string }[];
   offline: boolean; observations: { id: string; operationId: string; raw: string; expectedRaw: string }[]; managedPath: string;
   ordinaryInputs: Record<string, string | boolean | number>;
+  windowsEnvironment?: ReturnType<typeof bindWindowsTrustRecipe>;
   candidate?: Awaited<ReturnType<typeof assessRepairCandidate>>;
   inputs: NonNullable<RunResult['inputs']>;
 }
@@ -352,6 +354,7 @@ export async function prepareRepair(request: RepairRequest, controls: HostContro
     const bundle = rendered.bundle;
     const recipe = getRepairRecipe(variant.recipeRef) as Recipe | undefined;
     if (!recipe) return fail('invalid', 'SCHEMA_UNSUPPORTED', 'recipe-unavailable');
+    const windowsEnvironment = bindWindowsTrustRecipe(recipe, definition.managementId, managedPath, variant.recipeRef, observations);
     const validation = validateRecipe(recipe);
     if (!validation.valid) return recordPreparation({ status: 'invalid', runId, diagnostics: validation.diagnostics, record: disabled }, controls);
     const publicNames = Object.keys(recipe.inputs).filter(name => !recipe.inputs[name]?.sensitive);
@@ -359,7 +362,7 @@ export async function prepareRepair(request: RepairRequest, controls: HostContro
     const privateBindings = rendered.privateBindings ?? {};
     if (typeof privateBindings !== 'object' || !privateBindings || Array.isArray(privateBindings))
       return fail('invalid', 'INPUT_INVALID', 'repair-bindings');
-    const suppliedPrivate: Record<string, string> = { ...privateBindings };
+    const suppliedPrivate: Record<string, string> = { ...privateBindings, ...windowsEnvironment?.bindings };
     if (bundle !== undefined) suppliedPrivate.bundle = bundle;
     if (Object.keys(rendered.bindings).length !== publicNames.length ||
         Object.keys(rendered.bindings).some(name => !publicNames.includes(name)) ||
@@ -389,7 +392,7 @@ export async function prepareRepair(request: RepairRequest, controls: HostContro
       executableBindingDigests: Object.fromEntries(Object.entries(executables).map(([key, item]) =>
         [key, { path: item.path, launchPath: item.launchPath, sha256: item.sha256 }])),
       fingerprints: rendered.fingerprints, evaluatedAt: rendered.evaluatedAt,
-      observations: observations.map(item => ({ id: item.id, raw: item.raw })) });
+      observations: observations.map(item => ({ id: item.id, raw: item.raw })), windowsEnvironment: windowsEnvironment?.binding ?? null });
     const review: PreparedReview = { ...prepared.review, useCase: 'repair', mode: 'standalone',
       target: { scope: 'user', project: home }, inputs,
       observations: [...prepared.review.observations,
@@ -414,7 +417,7 @@ export async function prepareRepair(request: RepairRequest, controls: HostContro
       candidate,
       offlineVerification: definition.offlineVerification, offline: request.network === 'off', inputs,
       observations: observations.map(item => ({ id: item.id, operationId: item.operationId,
-        raw: item.raw, expectedRaw: item.expectedRaw })), managedPath, ordinaryInputs });
+        raw: item.raw, expectedRaw: item.expectedRaw })), managedPath, ordinaryInputs, ...(windowsEnvironment && { windowsEnvironment }) });
     return recordPreparation({ ...prepared, runId, review, prepared: handle }, controls);
   } catch (error) {
     if (error instanceof RepairInputMissing)
@@ -455,6 +458,7 @@ export async function applyRepair(handle: PreparedHandle, authorization: Authori
   if (controls.signal?.aborted) return { ...rejected('cancelled', 'CANCELLED'), completion: 'cancelled' };
   let configsValidated = false;
   const revalidate = async () => {
+    state.windowsEnvironment?.recheck();
     if (installedHelperSha256(state.id) !== state.helperSha256) throw new Error('review-stale');
     const candidate = state.candidate ? await assessRepairCandidate({ id: state.id, inputs: state.ordinaryInputs },
       { signal: controls.signal, budgetMs: 120000 }) : undefined;
