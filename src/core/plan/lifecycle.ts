@@ -381,8 +381,9 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   })];
   // A change goes only where its entry permits removal; fulfilment is projected over the claims left (C71).
   const root = scope === 'project' ? located.anchor : home;
-  // Releasing a switch-off by itself turns a skill on. Releasing it after an actual plugin uninstallation does not.
-  const enabled = enterprise && scope === 'user' ? releasing.flatMap(entry => {
+  // A whole removal can release a switch-off only after checking that the plugin is absent.
+  const enabled: NonNullable<PlanItemFacts['switchOff']>[] = [];
+  if (enterprise && scope === 'user') for (const entry of releasing) {
     const disabled = facts.get(`user\0${entry.managementId}`)?.switchOff;
     if (!disabled || plugins.some(({ managementId, plugin }) => managementId === disabled.framework && plugin.cli === disabled.cli &&
         plugin.contains.includes(disabled.item) && Boolean(plugin.undo?.length))) return [];

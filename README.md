@@ -852,8 +852,9 @@ such as Claude's `extraKnownMarketplaces` and `enabledPlugins`), each naming the
   belonging to the target. The organization must permit the exact skill and pin the claim's Catalog revision.
   A prohibition blocks either change, and a matching requirement blocks switching off. The review's
   `organization.pluginSkill` names `{ direction, framework, item }` so callers can distinguish admission of the
-  configuration effect from ordinary removal of a receipt. Apply reads the same policy again. Removing a whole
-  plugin can still remove its switch-offs with it when the plugin is being uninstalled.
+  configuration effect from ordinary removal of a receipt. Apply reads the same policy again. For a whole
+  plugin with recorded switch-offs, Core requires a recorded uninstall command and checks plugin absence before
+  releasing the switch-offs. An unverified uninstall could leave the plugin installed and turn its skills back on.
 - **Not yet:** a local plugin whose CLI can switch one item off (no Catalog profile has that route today). Whether a real
   Codex honours the block is a pending live check.
 

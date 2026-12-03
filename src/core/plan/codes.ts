@@ -59,6 +59,7 @@ const entries: RefusalCode[] = [
   { status: 'refused', code: 'input-binding-missing', fix: 'Replan with a Catalog that marks where each input value goes.' },
   // Local plugins and one-item switch-offs (samartomar/aih-core#173).
   { status: 'refused', code: 'switch-off-unsupported', fix: 'Remove the whole plugin; this CLI has no supported switch-off for one item.' },
+  { status: 'refused', code: 'switch-off-removal-unverified', fix: 'Use a plugin receipt that can verify absence, or have the organization permit turning the skill back on in its own review first.' },
   { status: 'invalid', code: 'switch-off-alone', fix: 'Prepare the switch-off as the only entry of its removal request.' },
   // Inspection, file comparison and reporting (samartomar/aih-core#174).
   { status: 'refused', code: 'tool-not-observed', fix: 'Inspect the host of a tool Core has an observed layout for.' },

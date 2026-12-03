@@ -140,9 +140,41 @@ await check('Enterprise uses the recorded native skill, exact policy permit and 
   policy([permit]);
   const again = await off();
   assert.equal((await apply(again.handle, approve(again.review), controls)).completion, 'complete');
-  // Removing the plugin itself also removes its switch-off. There is no remaining skill to turn on.
+  // Exit success without an absence check cannot justify removing a protected switch-off.
   policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
-  const whole = await prepareRemoval({ ...request, removals: [{ managementId: framework }] }, controls);
+  const removeWhole = () => prepareRemoval({ ...request, removals: [{ managementId: framework }] }, controls);
+  const unverified = await removeWhole();
+  assert.equal(unverified.code, 'switch-off-removal-unverified', JSON.stringify(unverified));
+  assert.equal(unverified.handle, undefined);
+  assert.equal(readFileSync(config, 'utf8'), changed);
+  policy([permit]);
+  const separately = await on();
+  assert.equal((await apply(separately.handle, approve(separately.review), controls)).completion, 'complete');
+  const ordinary = await removeWhole();
+  assert.ok(ordinary.handle, 'ordinary whole-plugin removal remains available without a switch-off');
+  assert.equal((await apply(ordinary.handle, approve(ordinary.review), controls)).completion, 'complete');
+  // A recorded presence check can prove absence. A command that exits successfully but leaves the plugin present keeps the switch-off.
+  const checkedPlan = codexPluginRequest();
+  const presence = { argv: ['codex', 'plugin', 'list'], expect: '<plugin>@<marketplace-name>' };
+  checkedPlan.profiles[0].plugins.verify = presence;
+  checkedPlan.plan.plan[0].verify = presence;
+  const checkedInstall = await prepare(checkedPlan);
+  assert.equal((await apply(checkedInstall.handle, approve(checkedInstall.review))).completion, 'complete');
+  const protectedSkill = await off();
+  assert.equal((await apply(protectedSkill.handle, approve(protectedSkill.review), controls)).completion, 'complete');
+  policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
+  const noOp = await removeWhole();
+  const previousMode = process.env.FAKE_CLIENT_MODE;
+  try {
+    process.env.FAKE_CLIENT_MODE = 'uninstall-noop';
+    const failed = await apply(noOp.handle, approve(noOp.review), controls);
+    assert.equal(failed.completion, 'incomplete', JSON.stringify(failed));
+    assert.equal(failed.steps[0].verification.reason, 'readback-present');
+  } finally {
+    if (previousMode === undefined) delete process.env.FAKE_CLIENT_MODE; else process.env.FAKE_CLIENT_MODE = previousMode;
+  }
+  assert.equal(readFileSync(config, 'utf8'), changed);
+  const whole = await removeWhole();
   assert.ok(whole.handle, JSON.stringify(whole));
   assert.equal(whole.review.organization.pluginSkill, undefined);
   assert.equal((await apply(whole.handle, approve(whole.review), controls)).completion, 'complete');
