@@ -385,10 +385,15 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   const enabled: NonNullable<PlanItemFacts['switchOff']>[] = [];
   if (enterprise && scope === 'user') for (const entry of releasing) {
     const disabled = facts.get(`user\0${entry.managementId}`)?.switchOff;
-    if (!disabled || plugins.some(({ managementId, plugin }) => managementId === disabled.framework && plugin.cli === disabled.cli &&
-        plugin.contains.includes(disabled.item) && Boolean(plugin.undo?.length))) return [];
-    return [disabled];
-  }) : [];
+    if (!disabled) continue;
+    const uninstall = plugins.filter(({ managementId, plugin }) => managementId === disabled.framework && plugin.cli === disabled.cli &&
+      plugin.contains.includes(disabled.item));
+    if (!uninstall.length) enabled.push(disabled);
+    else if (uninstall.some(({ plugin }) => !plugin.undo?.length || plugin.presenceCheck === 'none')) {
+      return { status: 'refused', code: 'switch-off-removal-unverified',
+        reason: `The recorded removal of \`${disabled.framework}\` cannot verify that the plugin is absent before releasing its skill switch-off.` };
+    }
+  }
   if (enabled.length && (removals.length !== 1 || selectors.length !== 1 || enabled.length !== 1))
     return invalid('/removals', 'switch-off-alone', 'Prepare switching a native plugin skill back on by itself.');
   const nativeOn = enterprise && enabled[0] ? (() => {
