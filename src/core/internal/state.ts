@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync,
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, isAbsolute, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { OwnedFileTransaction, fileIdentity, releaseRecordedStage, releaseStagedName, type OwnedFileRead } from './owned-file-transaction.js';
+import { OwnedFileTransaction, StagedCleanupPending, fileIdentity, releaseRecordedStage, releaseStagedName, type OwnedFileRead } from './owned-file-transaction.js';
 import { assertStrictJsonValueV1, assertWellFormedNfcV1, parseStrictJsonObjectV1 } from './strict-json.js';
 import { fileTransaction, pathPins, pinsMatch, sha256, userHomeRoot, validSegment } from './host-files.js';
 import { validCreatedDirectories, type CreatedDirectory } from './created-directories.js';
@@ -278,18 +278,21 @@ export function inspectTarget(root: string, path: string): OwnedFileRead {
 /**
  * Recover a stopped write before reading its target. New receipts identify the exact staging directory and filename
  * even if publication never happened. Older receipts can only settle a proven pair of names for the published file.
- * A live writer retains its stage, and custody still settles independently against the final name.
+ * Prepare leaves a live writer's stage alone. Apply repeats recovery under its own lock before it can replace a
+ * receipt. If cleanup of a recorded stage is still pending, the caller cannot proceed with a settled receipt view.
  */
-export function finishStagedWrites(roots: readonly string[]): void {
+export function finishStagedWrites(roots: readonly string[], alreadyLocked = false): void {
   let stored: ReturnType<typeof readOwnershipBatch>;
   // One batch, as the reads that follow: their protection checks are then already proven.
-  try { stored = readOwnershipBatch(roots, false); } catch { return; }
+  try { stored = readOwnershipBatch(roots, false); } catch (error) { if (alreadyLocked) throw error; return; }
   for (const [root, { value }] of stored) {
     if (!Object.values(value.items ?? {}).some(item => item.pending?.some(entry => entry.stage || entry.identity))) continue;
     let release: (() => void) | undefined;
+    if (!alreadyLocked) {
+      try { release = lockTarget(root); } catch { continue; } // A live writer keeps its stage.
+    }
     try {
-      release = lockTarget(root);
-      const current = readOwnership(root, false).value;
+      const current = alreadyLocked ? value : readOwnership(root, false).value;
       for (const item of Object.values(current.items ?? {})) for (const entry of item.pending ?? []) {
         if (!entry.stage && (!entry.owner || !entry.identity || entry.identity.endsWith(':0'))) continue;
         try {
@@ -299,9 +302,9 @@ export function finishStagedWrites(roots: readonly string[]): void {
           if (!containedPath(root, folder)) continue;
           if (entry.stage) releaseRecordedStage(folder, basename(path), entry.stage, entry.identity);
           else releaseStagedName(folder, basename(path), entry.identity!);
-        } catch { /* Leave entries that cannot be proved to belong to the write. */ }
+        } catch (error) { if (error instanceof StagedCleanupPending) throw error; }
       }
-    } catch { /* A live writer or an unverified receipt keeps the stage. */ }
+    } catch (error) { if (alreadyLocked || error instanceof StagedCleanupPending) throw error; }
     finally { try { release?.(); } catch { /* The lock's own recovery handles an incomplete release. */ } }
   }
 }

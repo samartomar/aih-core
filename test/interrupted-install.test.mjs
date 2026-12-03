@@ -3,8 +3,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -190,6 +193,83 @@ for (const phase of ['before-publication', 'after-publication']) test(`an interr
   assert.equal(readFileSync(join(folder, userFile), 'utf8'), FILES['SKILL.md']);
   assert.equal(readFileSync(member, 'utf8'), FILES['SKILL.md']);
   if (published) assert.equal(identity(member), publishedIdentity);
+});
+
+async function holdStagedFile(path) {
+  const { windowsPowerShell } = await import('../dist/core/internal/system-root.js');
+  const child = spawn(windowsPowerShell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference='Stop'
+    $file=[System.IO.File]::Open($env:AIHQ_TEST_STAGE,'Open','Read','ReadWrite')
+    try {
+      [Console]::Out.WriteLine('holding'); [Console]::Out.Flush()
+      [Console]::In.ReadLineAsync().Wait(30000) | Out-Null
+    } finally { $file.Dispose() }
+  `], { env: { ...process.env, AIHQ_TEST_STAGE: path }, windowsHide: true });
+  const exited = once(child, 'exit');
+  try {
+    const opened = await Promise.race([
+      once(child.stdout, 'data').then(([data]) => data.toString().trim()),
+      exited.then(([status]) => { throw new Error(`The file holder exited before opening the stage (${status})`); }),
+    ]);
+    assert.equal(opened, 'holding');
+  } catch (error) { child.kill(); await exited.catch(() => {}); throw error; }
+  return async () => { child.stdin.end('\n'); assert.deepEqual(await exited, [0, null]); };
+}
+
+test('Prepare retries a brief sharing failure while releasing an interrupted stage', async () => {
+  const target = project('briefly-busy-stage');
+  const stage = interruptWrite(target, 'before-publication');
+  const unlink = fs.unlinkSync;
+  let attempts = 0;
+  fs.unlinkSync = path => {
+    if (path === stage && ++attempts === 1) throw Object.assign(new Error('sharing violation'), { code: 'EBUSY' });
+    return unlink(path);
+  };
+  syncBuiltinESMExports();
+  try {
+    const { prepared, result } = await install(target);
+    assert.equal(prepared.status, 'ready', JSON.stringify(prepared.diagnostics));
+    assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+    assert.equal(attempts, 2);
+    assert.deepEqual(readdirSync(dirname(stage)).sort(), Object.keys(FILES).sort());
+  } finally { fs.unlinkSync = unlink; syncBuiltinESMExports(); }
+});
+
+for (const action of ['Prepare', 'Apply']) test(`${action} keeps the receipt when a Windows reader still holds the staged file`, { skip: process.platform !== 'win32' }, async () => {
+  const target = project(`busy-stage-${action.toLowerCase()}`);
+  const stage = interruptWrite(target, 'before-publication');
+  const originalReceipt = readFileSync(receiptPath(target));
+  const request = { useCase: 'policy', policy: policy(false), target: { project: target } };
+  let ready;
+  if (action === 'Apply') {
+    // Prepare may read during a live writer. The next Apply takes over only after that writer leaves.
+    const lock = join(state(), `lock-${sha256(target)}`);
+    const holder = join(lock, 'holder.json');
+    writeFileSync(holder, JSON.stringify({ pid: process.pid, host: hostname() }));
+    ready = await prepare(request, { logging: 'off' });
+    assert.equal(ready.status, 'ready', JSON.stringify(ready.diagnostics));
+    rmSync(holder);
+    rmdirSync(lock);
+  }
+  const release = await holdStagedFile(stage);
+  try {
+    if (ready) {
+      const refused = await apply(ready.prepared, approve(ready.review), { logging: 'off' });
+      assert.equal(refused.completion, 'rejected', JSON.stringify(refused.diagnostics));
+      assert.equal(refused.diagnostics[0]?.reason, 'staging-cleanup-pending');
+    } else {
+      const blocked = await prepare(request, { logging: 'off' });
+      assert.equal(blocked.status, 'blocked', JSON.stringify(blocked.diagnostics));
+      assert.equal(blocked.prepared, undefined);
+      assert.equal(blocked.diagnostics[0]?.reason, 'staging-cleanup-pending');
+    }
+    assert.deepEqual(readFileSync(receiptPath(target)), originalReceipt);
+    assert.equal(readFileSync(stage, 'utf8'), FILES['SKILL.md']);
+    assert.equal(existsSync(join(dirname(stage), 'SKILL.md')), false);
+  } finally { await release(); }
+  const { result } = await install(target);
+  assert.equal(result.completion, 'complete', JSON.stringify(result.diagnostics));
+  assert.deepEqual(readdirSync(dirname(stage)).sort(), Object.keys(FILES).sort());
 });
 
 test('when delete-on-close staging is unavailable, a stop before the identity was recorded leaves an empty placeholder', async () => {

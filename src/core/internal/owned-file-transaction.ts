@@ -57,27 +57,42 @@ export function validStageReservation(value: unknown): value is StageReservation
   return 'kind' in reservation ? reservation.kind === 'link' : typeof reservation.name === 'string' && STAGE_FOLDER.test(reservation.name);
 }
 
+export class StagedCleanupPending extends Error {
+  constructor(cause: unknown) { super('staging-cleanup-pending', { cause }); }
+}
+
+function retryStageCleanup<T>(cleanup: () => T): T | undefined {
+  try { return retryTransient(cleanup); }
+  catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new StagedCleanupPending(cause);
+  }
+}
+
 /** Remove only a proven staging name. A dedicated staging directory can also be removed once empty. */
 export function releaseRecordedStage(folder: string, final: string, stage: StageReservation, identity?: string): void {
-  if (!validStageReservation(stage) || !nativeRealpath || nativeRealpath(folder) !== folder || final.toLowerCase() === stage.file.toLowerCase()) return;
-  const directory = 'name' in stage ? join(folder, stage.name) : folder;
-  const stillOwned = () => {
-    const stats = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
-    return stats?.isDirectory() && `${stats.dev}:${stats.ino}` === stage.identity && nativeRealpath(directory) === directory;
-  };
-  if (!stillOwned()) return;
-  const temporary = join(directory, stage.file);
-  const stats = lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
-  if (stats) {
-    if (!stats.isFile() || stats.ino === 0n || `${stats.dev}:${stats.ino}` !== identity) return;
-    if (stats.nlink !== 1n && (stats.nlink !== 2n || fileIdentity(join(folder, final)) !== identity)) return;
-    if (!stillOwned() || fileIdentity(temporary) !== identity) return;
-    unlinkSync(temporary);
-  }
-  if ('name' in stage && stillOwned()) {
-    try { rmdirSync(directory); }
-    catch (error) { if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
-  }
+  if (!validStageReservation(stage) || !nativeRealpath || final.toLowerCase() === stage.file.toLowerCase()) return;
+  retryStageCleanup(() => {
+    if (nativeRealpath(folder) !== folder) return;
+    const directory = 'name' in stage ? join(folder, stage.name) : folder;
+    const stillOwned = () => {
+      const stats = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+      return stats?.isDirectory() && `${stats.dev}:${stats.ino}` === stage.identity && nativeRealpath(directory) === directory;
+    };
+    if (!stillOwned()) return;
+    const temporary = join(directory, stage.file);
+    const stats = lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+    if (stats) {
+      if (!stats.isFile() || stats.ino === 0n || `${stats.dev}:${stats.ino}` !== identity) return;
+      if (stats.nlink !== 1n && (stats.nlink !== 2n || fileIdentity(join(folder, final)) !== identity)) return;
+      if (!stillOwned() || fileIdentity(temporary) !== identity) return;
+      unlinkSync(temporary);
+    }
+    if ('name' in stage && stillOwned()) {
+      try { rmdirSync(directory); }
+      catch (error) { if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
+    }
+  });
 }
 
 /** Unsupported filesystem primitives, or permission to open the extra delete-on-close lease was refused. */
@@ -134,18 +149,20 @@ function writeLeasedStage({ directory, final, pinned, contents, mode, assertDest
  */
 export function releaseStagedName(folder: string, name: string, identity: string): boolean {
   if (STAGED_NAME.test(name) || typeof nativeRealpath !== "function") return false;
-  const folderIdentity = (): string | undefined => {
-    const stats = lstatSync(folder, { bigint: true });
-    return stats.isDirectory() && !stats.isSymbolicLink() && nativeRealpath(folder) === folder ? `${stats.dev}:${stats.ino}` : undefined;
-  };
-  const pinned = folderIdentity();
-  if (pinned === undefined) return false;
-  const stats = lstatSync(join(folder, name), { bigint: true });
-  if (!stats.isFile() || stats.ino === 0n || stats.nlink !== 2n || `${stats.dev}:${stats.ino}` !== identity) return false;
-  const staged = readdirSync(folder).filter(entry => STAGED_NAME.test(entry) && fileIdentity(join(folder, entry)) === identity);
-  if (staged.length !== 1 || folderIdentity() !== pinned) return false;
-  unlinkSync(join(folder, staged[0] as string));
-  return true;
+  return retryStageCleanup(() => {
+    const folderIdentity = (): string | undefined => {
+      const stats = lstatSync(folder, { bigint: true });
+      return stats.isDirectory() && !stats.isSymbolicLink() && nativeRealpath(folder) === folder ? `${stats.dev}:${stats.ino}` : undefined;
+    };
+    const pinned = folderIdentity();
+    if (pinned === undefined) return false;
+    const stats = lstatSync(join(folder, name), { bigint: true });
+    if (!stats.isFile() || stats.ino === 0n || stats.nlink !== 2n || `${stats.dev}:${stats.ino}` !== identity) return false;
+    const staged = readdirSync(folder).filter(entry => STAGED_NAME.test(entry) && fileIdentity(join(folder, entry)) === identity);
+    if (staged.length !== 1 || folderIdentity() !== pinned) return false;
+    unlinkSync(join(folder, staged[0] as string));
+    return true;
+  }) ?? false;
 }
 
 export type OwnedFileAction = "assert" | "write" | "remove";

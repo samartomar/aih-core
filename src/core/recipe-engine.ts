@@ -16,7 +16,7 @@ import { bindHookGroup, redactHookBindings } from './internal/hook-bindings.js';
 import { recipeFormatsForPolicy } from './internal/recipe-formats.js';
 import { dependencyOrder, inputAccepts } from './internal/policy-validation.js';
 import { directoryIdentity, directoryMap, directoryRecords, directoryParents, removeCreatedDirectories, type CreatedDirectories } from './internal/created-directories.js';
-import type { StageReservation } from './internal/owned-file-transaction.js';
+import { StagedCleanupPending, type StageReservation } from './internal/owned-file-transaction.js';
 import { canonicalTarget, fileTransaction, pathPins, pinsMatch, portableSegment, projectRoot, userHomeRoot, sha256, validSegment, type PathPin } from './internal/host-files.js';
 import { admitWrittenOwnership, contentTransaction, isContentRoot, ownershipDigest, ownershipInventory, lockTarget, waitLockTarget, ownershipPath, protectState, stateWritten, writeStateFile, readOwnership, validateOwnership, stageOwnership, sealOwnership, ownershipText, OWNERSHIP_RECORD_BYTES, stateFiles, stateRoot, writeHistory, finishStagedWrites, type AdmittedImage, type AdmittedReceipts, type Ownership, type Owner } from './internal/state.js';
 import { captureRecipeReference, captureInlineMaterials, createMaterialCaptureBudget, MaterialCaptureError,
@@ -1563,11 +1563,12 @@ export async function prepare(request: PolicyRequest, controls: HostControls = {
     }
   } catch (error) {
     const reason = error instanceof MaterialCaptureError ? error.reason : error instanceof Error ? error.message : 'preparation-failed';
-    result.status = reason === 'cancelled' ? 'cancelled' : ['custody-record-limit','output-path-alias','new-custody-legacy-request','trust-custody-conflict','trust-custody-pending'].includes(reason) ? 'blocked' : 'invalid';
+    result.status = reason === 'cancelled' ? 'cancelled' : ['custody-record-limit','output-path-alias','new-custody-legacy-request','trust-custody-conflict','trust-custody-pending','staging-cleanup-pending'].includes(reason) ? 'blocked' : 'invalid';
     const unavailable = ['archive-download-failed', 'archive-decompression-failed', 'archive-incomplete',
       'local-file-unavailable', 'local-root-unavailable', 'acquisition-deadline'].includes(reason);
     result.diagnostics = [diagnostic(reason === 'cancelled' ? 'CANCELLED' : reason === 'custody-record-limit' ? 'SOURCE_LIMIT' : result.status === 'blocked' ? 'STATE_CONFLICT' : unavailable ? 'PREREQUISITE_UNAVAILABLE' : 'INPUT_INVALID',
-      /^[a-z-]{1,64}$/.test(reason) ? reason : 'preparation-failed', 'Preparation could not admit the requested work.')];
+      /^[a-z-]{1,64}$/.test(reason) ? reason : 'preparation-failed', reason === 'staging-cleanup-pending' ?
+        'Core could not release a recorded staging file. Close any program holding it and prepare again.' : 'Preparation could not admit the requested work.')];
   }
   return finish();
   function finish(): PreparationResult {
@@ -1759,6 +1760,7 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
     if (mutatingRoots.length) protectState();
     // Acquire roots and the aggregate trust lock in one lexical order.
     for (const root of [...new Set([...mutatingRoots, ...(state.trustParticipant ? [state.trustParticipant.lockRoot] : [])])].sort()) unlocks.push(await waitLockTarget(root, controls.signal));
+    if (mutatingRoots.length) finishStagedWrites(mutatingRoots, true);
     // A bounded sweep of run folders earlier completed runs left behind, under this run's locks.
     if (mutatingRoots.length) try { sweepOrphanRecovery(); } catch { /* kept for a later run */ }
     // The originals the receipts name before this run: those this run releases are deleted at its end, at once.
@@ -2081,10 +2083,12 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
               if (invocation.cwdPins.some(pin => pin.identity === 'absent' && createdParents.some(parent => parent.path === pin.path)))
                 invocation.cwdPins = pathPins(invocation.cwd);
           }
-        } catch {
+        } catch (error) {
           // A failed write-ahead leaves the destination untouched: nothing was attempted.
           if (pendingFailed) { operation.reason = 'custody-write'; throw new Error('state-unwritable'); }
-          operation.application = 'failed'; operation.reason = 'file-effect'; operation.effectsUncertain = true;
+          operation.application = 'failed'; operation.effectsUncertain = true;
+          if (error instanceof StagedCleanupPending) { operation.reason = 'staging-cleanup-pending'; throw error; }
+          operation.reason = 'file-effect';
         }
       }
       if (operation.application === 'applied' || operation.application === 'already-satisfied') {
