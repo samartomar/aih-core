@@ -53,7 +53,41 @@ Run native verification from the standard user context. The facility evidence
 covers that context.
 [Windows object ownership](https://learn.microsoft.com/en-us/windows/win32/secauthz/owner-of-a-new-object)
 
-## Sign in before verification
+## Use a signed-in profile
+
+The `claude-win32-x64-2.1.285-signed-in-profile` candidate uses the pinned,
+unmodified Claude Code executable from the standard Windows user context.
+Create a fresh directory for verification and run `claude auth login` in that
+guest with `CLAUDE_CONFIG_DIR` pointing to it. Choose the Claude subscription
+sign-in in the login flow. Claude retains custody of the sign-in and handles
+updates to its profile. Keep the regular sign-in and verification profile in
+separate directories. [Claude authentication](https://code.claude.com/docs/en/authentication).
+
+Set `$profileRoot` to that absolute path and both numeric variables to the
+selected finite totals before starting one check.
+
+```powershell
+aih verify-client claude-code --candidate-smoke --signed-in-profile $profileRoot --model claude-opus-5-5 --max-turns $totalTurns --max-estimated-cost-usd $totalEstimatedUsd --json
+```
+
+Core asks the pinned client for its authentication status in the selected profile.
+If that status exposes usable account and organization metadata, Core matches it
+against exact same-session provider observations. Supply an independently
+confirmed account UUID and organization ID in `signedInProfile.expected` if
+first-party account metadata is unavailable. Use an API control or a JSON
+`--host-bindings` file with `signedInProfile: { profileRoot, expected }` for that
+form. Choose one form per check. Both sessions must report a valid matching
+account UUID and the selected exact model. The receipt omits the profile path,
+raw identifiers and client process output.
+
+A passing signed-in result has `profileVerification: passed`, exit 0 and
+`security.sandbox.level: hygiene-only`. Its native verdict stays `unverified`.
+It proves two fresh account-bound sessions answered the fixed challenge under
+the requested model within the existing limits. The check leaves MCP,
+instruction-loading and host-secret isolation outside its scope and cleans only
+the owned verification processes and temporary files.
+
+## Use a protected verification bundle
 
 The verification host prepares explicit protected locations for the Claude
 sign-in and the captured verification bundle. It verifies their filesystem
@@ -116,7 +150,8 @@ are unsandboxed. Moving to Linux, macOS or WSL2 does not supply the required
 whole-client coverage. HOME redirection, a Job or an isolated test runner therefore
 provides hygiene evidence only. [Claude sandboxing](https://code.claude.com/docs/en/sandboxing)
 
-Hygiene evidence stays `incomplete/unverified` with CLI exit 1. Full acceptance
+For the protected verification bundle, hygiene evidence stays
+`incomplete/unverified` with CLI exit 1. Full acceptance
 requires an observed admitted boundary covering the client and helpers,
 including synthetic denied-access canaries. Candidate execution never changes
 admission automatically, and no cell is admitted by this development artifact.

@@ -57,6 +57,9 @@ export interface NativeVerificationResult {
   package: { name: '@aihq/core'; version: string };
   status: 'complete' | 'incomplete' | 'invalid' | 'cancelled';
   verdict: 'verified' | 'failed' | 'unverified';
+  authenticationMode?: 'signed-in-profile';
+  /** Completion of the limited signed-in check. The native isolation verdict is independent. */
+  profileVerification?: 'passed' | 'unverified';
   proofScope: 'bundled-mechanism' | 'test-configuration' | 'production-configuration' | 'none';
   admission: 'admitted' | 'candidate-smoke';
   client: { id: NativeClientId | null; observedVersion: string | null; requestedModel?: string };
@@ -237,12 +240,31 @@ function bundleSemantics(document: NativeVerificationBundle): Diagnostic[] {
   return diagnostics;
 }
 
-function resultSemantics(document: NativeVerificationResult): Diagnostic[] {
+const nativeSessionRowIds = ['session-freshness', 'loading-mode', 'tool-restrictions', 'provider-authentication',
+  'tool-discovery', 'instruction-loading', 'read-only-query', 'isolation', 'cleanup'];
+const profileOutsideScope = new Set(['loading-mode', 'tool-discovery', 'instruction-loading']);
+/** Scope exclusions are explicit, so a missing prerequisite never counts as a completed profile check. */
+export function permittedProfileStage(stage: NativeStage): boolean {
+  return stage.outcome === 'passed' || stage.outcome === 'unavailable' &&
+    (stage.id === 'isolation' && stage.reason === 'isolation-unobserved' || profileOutsideScope.has(stage.id) && stage.reason === 'not-in-profile-scope');
+}
+
+export function nativeResultSemantics(document: NativeVerificationResult): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const invalid = (reason: string, path: string) => diagnostics.push(diagnostic('INPUT_INVALID', reason, path));
   const modelProblem = nativeModelEvidenceProblem(document);
   if (modelProblem) invalid('result-field', modelProblem);
   const rows = [...document.stages, ...document.sessions.flatMap(session => session.stages)];
+  const signedIn = document.authenticationMode === 'signed-in-profile';
+  const profilePassed = document.profileVerification === 'passed';
+  const fullyVerified = document.verdict === 'verified';
+  if (signedIn !== (document.profileVerification !== undefined) || signedIn && (fullyVerified || document.admission !== 'candidate-smoke' ||
+    document.proofScope !== 'none' || document.content !== null || document.security.sandbox.level === 'observed-os-boundary' ||
+    document.security.hostSecretIsolation.outcome === 'passed' || !document.client.requestedModel)) invalid('result-field', '/authenticationMode');
+  if (!signedIn && rows.some(stage => stage.id === 'profile-challenge' ||
+    ['not-in-profile-scope', 'profile-challenge-unobservable', 'profile-challenge-mismatch'].includes(stage.reason))) invalid('result-field', '/stages');
+  if (signedIn && document.sessions.length > 0 && (document.client.id !== 'claude' || document.platform.os !== 'win32' ||
+      document.platform.execution !== 'native' || document.security.sandbox.level !== 'hygiene-only')) invalid('result-field', '/platform');
   if (rows.some(stage => ['turn-limit-exhausted', 'estimated-cost-limit-exhausted', 'usage-unavailable'].includes(stage.reason)) &&
       !['incomplete', 'cancelled'].includes(document.status)) invalid('result-field', '/status');
   if (rows.length > 32) invalid('result-limit', '/stages');
@@ -260,15 +282,16 @@ function resultSemantics(document: NativeVerificationResult): Diagnostic[] {
       cost = cost === null || !session.usage ? null : cost + session.usage.estimatedCostUsd;
     }
     if (finite.turns !== turns || finite.estimatedCostUsd !== cost) invalid('result-field', '/limits/finite');
-    if (document.verdict === 'verified' && (turns === null || cost === null || turns > finite.maxTurns || cost > finite.maxEstimatedCostUsd ||
+    if ((fullyVerified || profilePassed) && (turns === null || cost === null || turns > finite.maxTurns || cost > finite.maxEstimatedCostUsd ||
         document.sessions.some(session => !session.usage || session.usage.turns > session.limits!.maxTurns))) invalid('result-field', '/limits/finite');
   } else if (document.sessions.some(session => session.limits !== undefined || session.usage !== undefined)) invalid('result-field', '/limits/finite');
-  const sessionRows = ['session-freshness', 'loading-mode', 'tool-restrictions', 'provider-authentication',
-    'tool-discovery', 'instruction-loading', 'read-only-query', 'isolation', 'cleanup'];
+  const sessionRows = signedIn ? nativeSessionRowIds.map(id => id === 'read-only-query' ? 'profile-challenge' : id) : nativeSessionRowIds;
   for (const [index, session] of document.sessions.entries()) {
     if (session.index !== index + 1 || session.stages.length !== sessionRows.length ||
         session.stages.some((stage, row) => stage.id !== sessionRows[row] || stage.session !== session.index))
       invalid('result-field', `/sessions/${index}`);
+    if (signedIn && session.stages.some(stage => profileOutsideScope.has(stage.id) ? stage.outcome !== 'unavailable' || stage.reason !== 'not-in-profile-scope' :
+      stage.id === 'isolation' && stage.outcome === 'passed')) invalid('result-field', `/sessions/${index}/stages`);
   }
   if (document.status === 'invalid') {
     if (document.stages.length || document.sessions.length) invalid('result-field', '/stages');
@@ -278,22 +301,30 @@ function resultSemantics(document: NativeVerificationResult): Diagnostic[] {
     if (document.cleanup.processes !== 'not-created' || document.cleanup.files !== 'not-created')
       invalid('result-field', '/cleanup');
   }
-  if (document.verdict === 'verified') {
+  if (fullyVerified || profilePassed) {
     if (document.status !== 'complete' || document.sessions.length !== 2 || rows.length === 0)
       invalid('result-field', '/verdict');
-    if (rows.some(stage => stage.outcome !== 'passed')) invalid('result-field', '/stages');
+    if (document.stages.some(stage => stage.outcome !== 'passed') || document.sessions.some(session => session.stages.some(stage =>
+      profilePassed ? !permittedProfileStage(stage) || ['session-freshness', 'tool-restrictions', 'provider-authentication', 'profile-challenge'].includes(stage.id) &&
+        (stage.evidence.kind !== 'match' || !stage.evidence.matched) : stage.outcome !== 'passed')))
+      invalid('result-field', '/stages');
     if (document.cleanup.processes !== 'confirmed' || document.cleanup.files !== 'removed')
       invalid('result-field', '/cleanup');
-    if (document.security.hostSecretIsolation.outcome !== 'passed')
-      invalid('result-field', '/security/hostSecretIsolation');
-    if (document.security.sandbox.level !== 'observed-os-boundary' || document.security.sandbox.mechanism === null ||
-        document.security.sandbox.reason !== 'observed' || document.security.hostSecretIsolation.reason !== 'observed')
-      invalid('result-field', '/security/sandbox');
+    if (profilePassed) {
+      if (document.security.sandbox.reason !== 'isolation-unobserved' || document.security.hostSecretIsolation.reason !== 'isolation-unobserved')
+        invalid('result-field', '/security');
+    } else {
+      if (document.security.hostSecretIsolation.outcome !== 'passed') invalid('result-field', '/security/hostSecretIsolation');
+      if (document.security.sandbox.level !== 'observed-os-boundary' || document.security.sandbox.mechanism === null ||
+        document.security.sandbox.reason !== 'observed' || document.security.hostSecretIsolation.reason !== 'observed') invalid('result-field', '/security/sandbox');
+    }
     if (document.client.id === null || document.client.observedVersion === null || document.adapter === null ||
-        document.content === null || document.proofScope === 'none' || document.platform.os === 'unsupported')
+        !profilePassed && (document.content === null || document.proofScope === 'none' || document.platform.os === 'unsupported'))
       invalid('result-field', '/content');
-    if (document.survivingProcesses.length || document.cleanup.retainedCell !== null || document.diagnostics.length)
+    if (document.survivingProcesses.length || document.cleanup.retainedCell !== null || document.diagnostics.some(item => !profilePassed || item.reason !== 'isolation-unobserved'))
       invalid('result-field', '/cleanup');
+    if (profilePassed && (!finite || document.verdict !== 'unverified' || document.limits.evidenceTruncated ||
+      document.sessions.some(session => session.observedModel !== document.client.requestedModel))) invalid('result-field', '/profileVerification');
     const requiredRunRows = [
       ['fixture-integrity', null, 'observed'], ['host-presence', null, 'observed'],
       ['identity-binding', null, 'observed'], ['cell-staging', null, 'observed'],
@@ -308,6 +339,12 @@ function resultSemantics(document: NativeVerificationResult): Diagnostic[] {
     if (!first?.process.clientSessionId || !second?.process.clientSessionId ||
         first.process.clientSessionId === second.process.clientSessionId || first.challengeSha256 === second.challengeSha256)
       invalid('result-field', '/sessions');
+    if (profilePassed) {
+      const digest = document.stages.find(stage => stage.id === 'cell-staging')?.evidence;
+      if (digest?.kind !== 'digest' || document.sessions.some(session => session.stagedConfigurationDigest !== digest.sha256) ||
+        document.stages.filter(stage => stage.id === 'configuration-unchanged').some(stage => stage.evidence.kind !== 'digest' || stage.evidence.sha256 !== digest.sha256))
+        invalid('result-field', '/stages');
+    }
     if (document.content && (document.sessions.some(session => session.stagedConfigurationDigest !== document.content!.stagedConfigurationDigest) ||
         document.stages.filter(stage => stage.id === 'cell-staging' || stage.id === 'configuration-unchanged')
           .some(stage => stage.evidence.kind !== 'digest' || stage.evidence.sha256 !== document.content!.stagedConfigurationDigest)))
@@ -353,7 +390,7 @@ export function validateNativeVerificationRequest(value: unknown): ValidationRes
 }
 export function validateNativeVerificationResult(value: unknown): ValidationResult {
   return validateDocument(value, 'result', RESULT_SCHEMA_ID, checkResultSchema,
-    document => resultSemantics(document as unknown as NativeVerificationResult));
+    document => nativeResultSemantics(document as unknown as NativeVerificationResult));
 }
 export function validateNativeVerificationBundle(value: unknown): ValidationResult {
   return validateDocument(value, 'bundle', BUNDLE_SCHEMA_ID, checkBundleSchema,

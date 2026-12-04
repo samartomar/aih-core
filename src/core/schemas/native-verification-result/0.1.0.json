@@ -78,6 +78,8 @@
         "unverified"
       ]
     },
+    "authenticationMode": { "const": "signed-in-profile" },
+    "profileVerification": { "enum": ["passed", "unverified"] },
     "proofScope": {
       "enum": [
         "bundled-mechanism",
@@ -532,6 +534,9 @@
         "instruction-source-ambiguous",
         "query-challenge-mismatch",
         "query-answer-mismatch",
+        "not-in-profile-scope",
+        "profile-challenge-mismatch",
+        "profile-challenge-unobservable",
         "configuration-changed",
         "isolation-unobserved",
         "isolation-violated",
@@ -567,6 +572,7 @@
         "tool-discovery",
         "instruction-loading",
         "read-only-query",
+        "profile-challenge",
         "isolation"
       ]
     },
@@ -844,6 +850,17 @@
     }
   },
   "allOf": [
+    {
+      "if": { "required": ["authenticationMode"], "properties": { "authenticationMode": {} } },
+      "then": { "required": ["profileVerification"], "properties": { "profileVerification": {}, "admission": { "const": "candidate-smoke" },
+        "verdict": { "enum": ["failed", "unverified"] }, "proofScope": { "const": "none" }, "content": { "type": "null" } } },
+      "else": { "not": { "required": ["profileVerification"], "properties": { "profileVerification": {} } } }
+    },
+    {
+      "if": { "required": ["profileVerification"], "properties": { "profileVerification": { "const": "passed" } } },
+      "then": { "properties": { "status": { "const": "ok" }, "completion": { "const": "complete" }, "verdict": { "const": "unverified" },
+        "sessions": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "object", "required": ["observedModel"], "properties": { "observedModel": {} } } } } }
+    },
     {
       "if": { "properties": { "verdict": { "const": "verified" }, "client": { "type": "object", "required": ["requestedModel"], "properties": { "requestedModel": {} } } } },
       "then": { "properties": { "sessions": { "type": "array", "items": { "type": "object", "required": ["observedModel"], "properties": { "observedModel": {} } } } } }

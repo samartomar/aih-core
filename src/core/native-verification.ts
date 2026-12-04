@@ -1,7 +1,7 @@
-import { release } from 'node:os';
-import { mkdirSync, lstatSync } from 'node:fs';
+import { release, tmpdir } from 'node:os';
+import { mkdirSync, lstatSync, realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, isAbsolute, relative } from 'node:path';
 import type { Diagnostic } from './types.js';
 import { validateNativeVerificationRequest } from './native-contracts.js';
 import type { NativeVerificationRequest, NativeVerificationResult } from './native-contracts.js';
@@ -10,7 +10,7 @@ import { canonicalJson } from './internal/canonical.js';
 import { sha256 } from './internal/host-files.js';
 import { NativeStop, nativeProbeGuidance, nativeSnapshot, nativeDiagnostic, validateNativeControls } from './internal/native-input.js';
 import { emptyNativeResult, invalidNativeResult, appendNativeStage, finishNativeResult, addNativeDiagnostic, type NativeStage } from './internal/native-result.js';
-import { acquireNativeSupplied, captureNativeInstalledMembers, captureNativeHelpers, revalidateNativeHelpers, nativeReadPinned, nativeReadPinnedRuntime, validateMaterialTrees, type NativeMaterial } from './internal/native-material.js';
+import { acquireNativeSupplied, captureNativeInstalledMembers, captureNativeHelpers, revalidateNativeHelpers, nativeReadPinned, nativeReadPinnedRuntime, validateMaterialTrees, nativeTreeDigest, type NativeMaterial } from './internal/native-material.js';
 import { createNativeCell, stageNativeCell, checkNativePersistence, nativeStatePlan, removeNativeCell, type NativeCell } from './internal/native-cell.js';
 import { evaluateNativeSession, type NativeRuntime, type NativeSessionHandle, type NativeSessionObservations } from './internal/native-session.js';
 import { nativeRuntime } from './internal/native-runtime.js';
@@ -26,6 +26,8 @@ export interface NativeVerificationControls {
   admission?: 'admitted' | 'candidate-smoke';
   testIdentity?: { adapterId: 'claude-oauth-otel.v1'; provisionedRoot: string; manifestSha256: string;
     expected: { accountUuid: string; organizationId: string } };
+  /** Explicit Windows candidate profile. The normal client retains custody of the sign-in. */
+  signedInProfile?: { profileRoot: string; expected?: { accountUuid: string; organizationId: string } };
   configurationSources?: Record<string, { archivePath: string; archiveSha256: string; archiveBytes: number;
     manifestPath: string; manifestSha256: string; manifestBytes: number }>;
 }
@@ -33,6 +35,13 @@ export function invalidNativeVerificationResult(diagnostics: Diagnostic[], reque
   return invalidNativeResult(diagnostics, request, controls);
 }
 const safeHostValue = (value: string): string => /^[a-zA-Z0-9 ._()+:#/-]{1,128}$/.test(value) ? value : 'unavailable';
+const accountUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+function profileOutsideCell(profileRoot: string, parent: string): boolean {
+  try {
+    const offset = relative(realpathSync.native(profileRoot), realpathSync.native(parent));
+    return offset === '..' || offset.startsWith('..\\') || isAbsolute(offset);
+  } catch { return false; }
+}
 const blankObservations = (): NativeSessionObservations => ({ sessionId: null, resumed: false, loading: 'unobservable', restrictions: 'unobservable', authentication: 'missing',
   discovery: { complete: false, clientTools: [], serverList: false }, instructions: { nativeSha256: [], attestations: [], rejected: false, alternateRead: false },
   query: { correlated: false, challengeMatched: false, resultSha256: null, answerSha256: null }, isolation: 'unobservable', serverPeerBound: false,
@@ -76,6 +85,11 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
     host = validateNativeControls(controls, selected as unknown as Record<string, unknown>);
   } catch (error) { return invalidNativeResult([nativeDiagnostic(error instanceof NativeStop ? error.reason : 'strict-json')], request, controls); }
   const result = emptyNativeResult(selected, host); result.status = 'incomplete';
+  const profile = host.signedInProfile;
+  if (profile) {
+    result.authenticationMode = 'signed-in-profile';
+    result.profileVerification = 'unverified';
+  }
   const model = host.model ?? selected.model;
   if (model !== undefined) result.client.requestedModel = model;
   const maxTurns = host.maxTurns ?? selected.maxTurns;
@@ -87,6 +101,7 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
   const check = () => { if (host.signal?.aborted) throw new NativeStop('cancelled'); if (performance.now() >= deadline) throw new NativeStop('budget-exhausted'); };
   const row = (id: string, outcome: NativeStage['outcome'], reason: string, session: 1 | 2 | null = null, evidence: NativeStage['evidence'] = { kind: 'none' }) => appendNativeStage(result, { id, outcome, reason, session, evidence });
   let activeStage = 'fixture-integrity'; let cell: NativeCell | undefined; let handle: NativeSessionHandle | undefined;
+  let provedAccount: string | undefined;
   let cleanupDeadline: number | undefined; let processesConfirmed = true; let helperProcessesCreated = false; let stopped: string | undefined;
   const cleanupEnd = () => cleanupDeadline ??= performance.now() + 10000;
   const cleanupCheck = () => { if (performance.now() >= cleanupEnd()) throw new NativeStop('cleanup-unresolved'); };
@@ -139,26 +154,30 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
     const clientDefinitions = runtime.nativeDefinitions.filter(definition => definition.client === selected.client);
     if (!clientDefinitions.length) throw new NativeStop('client-unsupported', 'unsupported');
     const definition = clientDefinitions.find(definition => definition.platform.os === result.platform.os && definition.platform.arch === result.platform.arch &&
-      definition.platform.execution === result.platform.execution && definition.platform.osRelease === result.platform.osRelease);
+      definition.platform.execution === result.platform.execution && definition.platform.osRelease === result.platform.osRelease &&
+      definition.authenticationMode === result.authenticationMode);
     if (!definition) throw new NativeStop('platform-unsupported', 'unsupported');
     if (host.admission !== 'candidate-smoke' && definition.state !== 'admitted') throw new NativeStop('cell-not-admitted', 'unsupported');
     if (definition.state === 'admitted' && !definition.evidenceSha256) throw new NativeStop('cell-not-admitted', 'unsupported');
     if (runtime.nativeManagedRestriction?.(definition)) throw new NativeStop('managed-restriction', 'restricted');
     const bundled = await runtime.nativeBundledFixture(definition, { check });
     let material: NativeMaterial;
-    if (selected.configuration?.kind === 'supplied') material = acquireNativeSupplied(selected, host, check, options.bundleSchema);
+    if (profile) material = { ...bundled, outputTree: [], instructions: [], bytes: new Map(), outputTreeSha256: nativeTreeDigest([]) };
+    else if (selected.configuration?.kind === 'supplied') material = acquireNativeSupplied(selected, host, check, options.bundleSchema);
     else material = bundled;
     check(); validateMaterialTrees(material);
     if (material.adapterId !== definition.id && material.adapterId !== definition.parserId) throw new NativeStop('configuration-channel-unsupported', 'unsupported');
-    const guardrailBytes = captureNativeInstalledMembers([...definition.runtimeMembers, ...definition.guardrails.map(file => file.member)], check, bundled.bytes);
-    const baselineGuardrails = { files: definition.guardrails, bytes: guardrailBytes, sha256: definition.guardrailsSha256 };
-    const effectiveGuardrails = runtime.nativeGuardrails?.(definition, material, baselineGuardrails) ?? baselineGuardrails;
+    const guardrails = profile ? [] : definition.guardrails;
+    const guardrailBytes = captureNativeInstalledMembers([...definition.runtimeMembers, ...guardrails.map(file => file.member)], check, bundled.bytes);
+    const baselineGuardrails = { files: guardrails, bytes: guardrailBytes, sha256: profile ? nativeTreeDigest([]) : definition.guardrailsSha256 };
+    const effectiveGuardrails = (profile ? undefined : runtime.nativeGuardrails?.(definition, material, baselineGuardrails)) ?? baselineGuardrails;
     validateMaterialTrees({ outputTree: effectiveGuardrails.files, outputTreeSha256: effectiveGuardrails.sha256, instructions: [] });
     result.adapter = { id: definition.id, sha256: sha256(canonicalJson({ definition, helpersSha256: helpers.sha256 })) };
-    result.proofScope = material.scope;
+    if (!profile) result.proofScope = material.scope;
     row('fixture-integrity', 'passed', 'observed', null, { kind: 'digest', sha256: material.manifestSha256 });
     activeStage = 'host-presence';
-    const pin = await runtime.resolveNativeClient(definition, { deadline, signal: host.signal, acquireCell: async () => {
+    const acquireCell = async () => {
+      if (profile && !profileOutsideCell(profile.profileRoot, host.sandboxRoot ?? tmpdir())) throw new NativeStop('identity-binding-invalid');
       cell ??= createNativeCell(host.sandboxRoot, check, created => { cell = created; });
       if (!await runtime.protectNativeCell(cell, { deadline, signal: host.signal })) throw new NativeStop('staging-unavailable');
       for (const directory of [cell.home, cell.project, cell.scratch, cell.credentials, cell.observations]) {
@@ -166,7 +185,8 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
         if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) throw new NativeStop('staging-unavailable');
       }
       return cell;
-    } });
+    };
+    const pin = await runtime.resolveNativeClient(definition, { deadline, signal: host.signal, acquireCell });
     result.limits.observedBytes += pin.probeBytes ?? 0;
     if ('outcome' in pin) {
       if (pin.cleanup) { helperProcessesCreated = true; processesConfirmed = processesConfirmed && pin.cleanup.confirmed; result.survivingProcesses = [...result.survivingProcesses, ...pin.cleanup.survivors].slice(0, 32); }
@@ -175,7 +195,8 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
     }
     helperProcessesCreated = pin.probeCreated === true;
     check();
-    if (!runtime.nativeServerEvidenceAvailable(material)) throw new NativeStop('server-evidence-unavailable');
+    if (profile && pin.sha256 !== definition.executableSha256) throw new NativeStop('executable-changed');
+    if (!profile && !runtime.nativeServerEvidenceAvailable(material)) throw new NativeStop('server-evidence-unavailable');
     if (material.scope === 'production-configuration' && material.server.evidenceAdapterId === 'aihq.fixture.v1') throw new NativeStop('server-evidence-unavailable');
     const executablePins = [{ path: pin.executable, sha256: pin.sha256, read: nativeReadPinned }, ...pin.runtime.map(value => ({ ...value, read: nativeReadPinnedRuntime }))];
     for (const member of executablePins) if (sha256(member.read(member.path, 256 * 1024 * 1024, check)) !== member.sha256) throw new NativeStop('executable-changed');
@@ -184,15 +205,23 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
     if (!definition.clientVersions.includes(pin.observedVersion)) throw new NativeStop('version-unsupported', 'unsupported');
     const capabilities = await runtime.nativeCapabilities(definition, { deadline, signal: host.signal });
     check();
-    if (!capabilities.credentialChannel) throw new NativeStop('authentication-channel-unsupported', 'unsupported');
+    if (profile ? !capabilities.signedInProfile || !runtime.captureSignedInProfile : !capabilities.credentialChannel)
+      throw new NativeStop('authentication-channel-unsupported', 'unsupported');
     if (!capabilities.lifecycle) throw new NativeStop(capabilities.reason ?? 'termination-unresolved');
-    if (!capabilities.peerIdentity) throw new NativeStop('server-evidence-unavailable');
+    if (!profile && !capabilities.peerIdentity) throw new NativeStop('server-evidence-unavailable');
     row('host-presence', 'passed', 'observed');
     activeStage = 'identity-binding';
-    if (!host.testIdentity) throw new NativeStop('authentication-unavailable');
-    const identity = await runtime.captureNativeIdentity(host.testIdentity, definition, { deadline, signal: host.signal }); check();
+    const expected = profile?.expected ?? host.testIdentity?.expected;
+    if (!profile && !host.testIdentity) throw new NativeStop('authentication-unavailable');
+    const roots = pin.runtime.map(value => value.path);
+    const identity = profile ? await (async () => {
+      const active = await acquireCell();
+      return runtime.captureSignedInProfile!(profile, definition, { pin, cell: active, environment: environment(active, pin.executable, roots), deadline, signal: host.signal });
+    })() : await runtime.captureNativeIdentity(host.testIdentity!, definition, { deadline, signal: host.signal });
+    check();
     if ('outcome' in identity) throw new NativeStop(identity.reason, identity.outcome);
-    if (identity.expected.accountUuid !== host.testIdentity.expected.accountUuid || identity.expected.organizationId !== host.testIdentity.expected.organizationId ||
+    if (Boolean(profile) !== ('profileRoot' in identity) || expected && (identity.expected.accountUuid !== expected.accountUuid ||
+      identity.expected.organizationId !== expected.organizationId) ||
       !await runtime.revalidateNativeIdentity(identity, { check })) throw new NativeStop('identity-binding-invalid');
     row('identity-binding', 'passed', 'observed', null, { kind: 'match', matched: true });
     activeStage = 'cell-staging'; cell ??= createNativeCell(host.sandboxRoot, check, created => { cell = created; });
@@ -200,15 +229,15 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
     check();
     if (!await runtime.revalidateNativeIdentity(identity, { check })) throw new NativeStop('identity-binding-invalid');
     // Fixed client-owned state, validated before any write; inspection stays in the installed adapter.
-    const inspector = runtime.inspectNativeState?.bind(runtime);
+    const inspector = profile ? undefined : runtime.inspectNativeState?.bind(runtime);
     const statePlan = nativeStatePlan(runtime.nativeStatePaths(definition), [...material.outputTree, ...effectiveGuardrails.files],
-      definition.credentialDestination.path, inspector ? (root, path, bytes, diagnose) => inspector(definition, { root, path, bytes, diagnose }) : undefined,
+      profile ? undefined : definition.credentialDestination.path, inspector ? (root, path, bytes, diagnose) => inspector(definition, { root, path, bytes, diagnose }) : undefined,
       runtime.classifyNativePersistence ? fact => runtime.classifyNativePersistence!(definition, fact) : undefined);
     const persistence = (stage: 'before-session-2' | 'after-session-2') => checkNativePersistence(cell!, statePlan, check,
       diagnostics => runtime.publishNativePersistence?.({ cell: cell!, stage, diagnostics }));
     const stagedConfigurationDigest = stageNativeCell(cell, material, effectiveGuardrails.files, effectiveGuardrails.bytes, effectiveGuardrails.sha256,
-      { destination: definition.credentialDestination.path, bytes: identity.credential }, check);
-    result.content = { bundleId: material.id, manifestSha256: material.manifestSha256, archiveSha256: material.archiveSha256,
+      'credential' in identity ? { destination: definition.credentialDestination.path, bytes: identity.credential } : undefined, check);
+    if (!profile) result.content = { bundleId: material.id, manifestSha256: material.manifestSha256, archiveSha256: material.archiveSha256,
       outputTreeSha256: material.outputTreeSha256, guardrailsSha256: effectiveGuardrails.sha256, stagedConfigurationDigest };
     row('cell-staging', 'passed', 'observed', null, { kind: 'digest', sha256: stagedConfigurationDigest });
     for (const index of [1, 2] as const) {
@@ -231,13 +260,15 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
       activeStage = 'session-start';
       if (!revalidateNativeHelpers(helpers, check) || !await runtime.revalidateNativeClient(pin, { check }) ||
         executablePins.some(member => sha256(member.read(member.path, 256 * 1024 * 1024, check)) !== member.sha256)) throw new NativeStop('executable-changed');
+      if (profile && !await runtime.revalidateNativeIdentity(identity, { check })) throw new NativeStop('identity-binding-invalid');
       const challenge = randomBytes(32).toString('hex');
       const queryArguments = material.server.challenge.mode === 'argument' ? { ...material.server.queryArguments, [material.server.challenge.field]: challenge } : material.server.queryArguments;
       const sessionDeadline = index === 1 ? performance.now() + Math.max(0, deadline - performance.now()) / 2 : deadline;
       const launched = await runtime.startNativeSession({ definition, pin, identity, cell, material, guardrails: effectiveGuardrails.files, index, challenge, deadline: sessionDeadline, limits: sessionLimits,
         ...(model === undefined ? {} : { model }),
-        signal: host.signal, environment: environment(cell, pin.executable, pin.runtime.map(value => value.path)),
-        prompt: `Perform explicit native verification. Attest the initially loaded instructions with the session challenge ${challenge}. Discover the configured server tools and call ${material.server.queryTool} with ${canonicalJson(queryArguments)}. Return the exact server answer.` });
+        signal: host.signal, environment: environment(cell, pin.executable, roots),
+        prompt: profile ? `Respond with exactly this verification challenge: ${challenge}` :
+          `Perform explicit native verification. Attest the initially loaded instructions with the session challenge ${challenge}. Discover the configured server tools and call ${material.server.queryTool} with ${canonicalJson(queryArguments)}. Return the exact server answer.` });
       if ('outcome' in launched && !launched.partial) {
         // A platform context can own helper/IPC resources before any client PID
         // exists. Keep its cleanup receipt so an unresolved helper retains the cell.
@@ -291,12 +322,20 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
       result.limits.observedBytes += observations.counts.observedBytes;
       result.limits.telemetryEvents += observations.counts.telemetryEvents;
       result.limits.rpcMessages += observations.counts.rpcMessages;
+      if (profile && observations.authentication === 'matched') {
+        const account = observations.accountUuid;
+        if (!finalizedObservations || !account || !accountUuid.test(account)) observations = { ...observations, authentication: 'missing' };
+        else if (identity.expected.accountUuid !== undefined && identity.expected.accountUuid !== account ||
+          provedAccount !== undefined && provedAccount !== account) observations = { ...observations, authentication: 'conflict' };
+        else provedAccount = account;
+      }
       evaluateNativeSession(result, session, observations, material, index === 2 ? result.sessions[0]!.process.clientSessionId : null, sessionStop);
-      const sessionDecisive = session.stages.some(stage => stage.outcome !== 'passed' && !(stage.id === 'isolation' && stage.outcome === 'unavailable'));
+      const sessionDecisive = session.stages.some(stage => stage.outcome !== 'passed' && !(stage.id === 'isolation' && stage.outcome === 'unavailable') &&
+        !(profile && stage.reason === 'not-in-profile-scope'));
       const confirmed = await cleanupHandle(handle, index === 1 && !sessionStop && !sessionDecisive); handle = undefined;
       const cleanupStage: NativeStage = { id: 'cleanup', session: index, outcome: confirmed ? 'passed' : 'unavailable', reason: confirmed ? 'observed' : 'termination-unresolved', evidence: { kind: 'none' } };
       session.stages.push(cleanupStage); addNativeDiagnostic(result, cleanupStage);
-      if (result.sessions.every(value => value.stages.some(stage => stage.id === 'isolation' && stage.outcome === 'passed'))) {
+      if (!profile && result.sessions.every(value => value.stages.some(stage => stage.id === 'isolation' && stage.outcome === 'passed'))) {
         result.security = { sandbox: { level: 'observed-os-boundary', mechanism: definition.isolation.observerId, reason: 'observed' }, hostSecretIsolation: { outcome: 'passed', reason: 'observed' } };
       } else {
         result.security = { sandbox: { level: 'hygiene-only', mechanism: definition.isolation.mechanism, reason: 'isolation-unobserved' }, hostSecretIsolation: { outcome: 'unavailable', reason: 'isolation-unobserved' } };
@@ -311,6 +350,7 @@ export async function verifyNative(request: unknown, controls: NativeVerificatio
       if (!confirmed) break;
       if (index === 2) {
         activeStage = 'configuration-unchanged';
+        if (profile && !await runtime.revalidateNativeIdentity(identity, { check })) throw new NativeStop('identity-binding-invalid');
         if (!persistence('after-session-2')) throw new NativeStop('configuration-changed', 'failed');
         row('configuration-unchanged', 'passed', 'after-session-2', 2, { kind: 'digest', sha256: stagedConfigurationDigest });
       }

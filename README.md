@@ -350,8 +350,8 @@ from ordinary inspection. Inspection retains its presence/version and optional
 TLS checks without launching configured MCP commands, servers or client sessions.
 Native verification uses explicit input, a disposable cell and bounded evidence.
 Start a fresh Claude sign-in on the machine or guest running the check. Run
-`claude auth login` with `CLAUDE_CONFIG_DIR` set to the sign-in directory supplied
-by the verification host. Use the bindings from that sign-in when launching sessions.
+`claude auth login` with `CLAUDE_CONFIG_DIR` set to the verification profile directory.
+Choose the Claude subscription sign-in in the login flow.
 
 ```js
 import { verifyClient } from '@aihq/core';
@@ -367,6 +367,17 @@ const result = await verifyClient({
 aih verify-client claude-code --json
 aih verify-client claude-code --candidate-smoke --host-bindings verification-bindings.json --max-turns "$total_turns" --max-estimated-cost-usd "$total_estimated_usd" --json
 ```
+
+On the supported Windows guest, pass the absolute verification profile path to
+`--signed-in-profile` for a limited signed-in check. Use `--candidate-smoke`, an
+exact `--model` and both finite limits. Claude handles the sign-in in that profile.
+Core checks same-session account, organization, exact model and a fixed response
+in two distinct fresh sessions. On success, the result records `signed-in-profile`
+in `authenticationMode`, `passed` in `profileVerification` and `hygiene-only` in
+`security.sandbox.level`.
+It keeps `verdict: unverified`, since this check provides no isolation,
+instruction-loading or MCP proof. Cleanup applies to verification processes and
+temporary files. [Windows setup and evidence details](docs/native-windows-verification.md#use-a-signed-in-profile).
 
 Set `total_turns` and `total_estimated_usd` to your selected whole-attempt totals
 before running the smoke command.
@@ -421,8 +432,10 @@ That evidence remains associated with the earlier artifact. See
 The default whole-check budget is 180000 ms; `--budget-ms` accepts integers
 1000–600000. Cancellation uses `controls.signal` or CLI SIGINT. Cleanup has one
 additional 10000 ms allowance, with unresolved resources reported explicitly.
-JSON output contains one result and no raw process output. Exit codes are 0 for
-`ok` `complete` `verified`, 2 for `refused` or `invalid`, 130 for cancellation and 1 otherwise.
+JSON output contains one result and no raw process output. A complete check exits
+0 with `verdict: verified` or, for an explicit signed-in profile check, with
+`profileVerification: passed`. Exit codes are 2 for `refused` or `invalid`,
+130 for cancellation and 1 otherwise.
 No verification result grants Apply approval or organization authority.
 
 Launching sessions also requires explicit `maxTurns` and `maxEstimatedCostUsd`

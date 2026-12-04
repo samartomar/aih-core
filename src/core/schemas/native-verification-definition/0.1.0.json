@@ -40,6 +40,8 @@
         "admitted"
       ]
     },
+    "authenticationMode": { "const": "signed-in-profile" },
+    "executableSha256": { "$ref": "#/$defs/sha256" },
     "platform": {
       "type": "object",
       "additionalProperties": false,
@@ -117,13 +119,6 @@
         "type": "string",
         "maxLength": 1024,
         "pattern": "^(?![\\s\\S]*\\{\\{)[^$\\u0000]{0,1024}$"
-      },
-      "not": {
-        "type": "array",
-        "contains": {
-          "type": "string",
-          "pattern": "^(--bare|--resume|-r|--continue|-c|--session-id|--fork-session|--mcp-config|--strict-mcp-config|--settings|--setting-sources|--system-prompt|--system-prompt-file|--append-system-prompt|--append-system-prompt-file|--add-dir|--plugin-dir|--agents|--permission-prompt-tool|--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--debug-file)(?:=|$)"
-        }
       }
     },
     "parserId": {
@@ -264,6 +259,20 @@
     }
   },
   "allOf": [
+    {
+      "if": { "required": ["authenticationMode"], "properties": { "authenticationMode": {} } },
+      "then": {
+        "required": ["executableSha256"],
+        "properties": { "executableSha256": {}, "client": { "const": "claude-code" }, "state": { "const": "candidate" }, "lifecycleId": { "const": "windows-job.v1" } }
+      },
+      "else": {
+        "not": { "required": ["executableSha256"], "properties": { "executableSha256": {} } },
+        "properties": {
+          "sessionArgv": { "type": "array", "not": { "type": "array", "contains": { "type": "string",
+            "pattern": "^(--bare|--resume|-r|--continue|-c|--session-id|--fork-session|--mcp-config|--strict-mcp-config|--settings|--setting-sources|--system-prompt|--system-prompt-file|--append-system-prompt|--append-system-prompt-file|--add-dir|--plugin-dir|--agents|--permission-prompt-tool|--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--debug-file)(?:=|$)" } } }
+        }
+      }
+    },
     {
       "$comment": "Recognizes an exact historical admission document. Execution selects from the separate active registry.",
       "if": {
@@ -509,16 +518,8 @@
         }
       },
       "else": {
-        "type": "object",
-        "properties": {
-          "sessionArgv": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "minLength": 1
-            }
-          }
-        }
+        "if": { "not": { "required": ["authenticationMode"], "properties": { "authenticationMode": {} } } },
+        "then": { "properties": { "sessionArgv": { "type": "array", "items": { "type": "string", "minLength": 1 } } } }
       }
     },
     {

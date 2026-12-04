@@ -69,6 +69,58 @@ test('explicit model verification requires matching evidence in both sessions an
     assert.deepEqual(validateNativeVerificationResult(stopped).diagnostics, []);
   }
 });
+
+test('signed-in profile checks bind both sessions without claiming isolation or configuration proof', { skip: process.platform !== 'win32' }, async t => {
+  const result = await controlled(t, 'profile-success');
+  assert.equal(result.status, 'ok', JSON.stringify(result.stages));
+  assert.equal(result.completion, 'complete');
+  assert.equal(result.authenticationMode, 'signed-in-profile');
+  assert.equal(result.profileVerification, 'passed');
+  assert.equal(result.verdict, 'unverified');
+  assert.equal(result.proofScope, 'none');
+  assert.equal(result.security.sandbox.level, 'hygiene-only');
+  assert.equal(result.security.hostSecretIsolation.outcome, 'unavailable');
+  assert.deepEqual(result.sessions.map(session => session.observedModel), ['claude-opus-5-5', 'claude-opus-5-5']);
+  assert.equal(result.cleanup.files, 'removed');
+  assert.equal(result.cleanup.processes, 'confirmed');
+  for (const { stages } of result.sessions) {
+    assert.ok(stages.some(stage => stage.id === 'profile-challenge' && stage.outcome === 'passed'));
+    for (const id of ['loading-mode', 'tool-discovery', 'instruction-loading'])
+      assert.ok(stages.some(stage => stage.id === id && stage.reason === 'not-in-profile-scope'));
+  }
+  for (const mutate of [
+    receipt => { receipt.verdict = 'verified'; },
+    receipt => { receipt.security.sandbox.level = 'observed-os-boundary'; },
+    receipt => { delete receipt.authenticationMode; },
+    receipt => { receipt.sessions[1].process.clientSessionId = receipt.sessions[0].process.clientSessionId; },
+    receipt => { delete receipt.sessions[1].observedModel; },
+    receipt => { receipt.sessions[1].stages.find(stage => stage.id === 'profile-challenge').outcome = 'unavailable'; },
+    receipt => { receipt.sessions[1].stages.find(stage => stage.id === 'provider-authentication').evidence.matched = false; },
+    receipt => { receipt.cleanup.files = 'retained'; },
+  ]) {
+    const forged = structuredClone(result);
+    mutate(forged);
+    assert.equal(validateFormat(forged).status, 'invalid');
+  }
+});
+
+test('signed-in mode refuses missing account evidence and a change across sessions', { skip: process.platform !== 'win32' }, async t => {
+  for (const [scenario, started, reason] of [['profile-no-first-uuid', 1, 'authentication-unavailable'], ['profile-account-switch', 2, 'identity-conflict']]) {
+    const result = await controlled(t, scenario);
+    assert.equal(result.profileVerification, 'unverified');
+    assert.equal(result.sessions.length, started);
+    assert.ok(result.sessions.at(-1).stages.some(stage => stage.id === 'provider-authentication' && stage.reason === reason));
+    assert.equal(result.cleanup.processes, 'confirmed');
+  }
+});
+
+test('owned cleanup never targets the signed-in profile', { skip: process.platform !== 'win32' }, async t => {
+  const result = await controlled(t, 'profile-overlap');
+  assert.equal(result.profileVerification, 'unverified');
+  assert.deepEqual(result.sessions, []);
+  assert.equal(result.cleanup.files, 'not-created');
+  assert.ok(result.stages.some(stage => stage.reason === 'identity-binding-invalid'));
+});
 for (const [scenario, reason, sessions] of [
   ['usage-missing','usage-unavailable',1], ['usage-missing-second','usage-unavailable',2],
   ['cost-depleted','estimated-cost-limit-exhausted',1], ['turn-depleted','turn-limit-exhausted',1],
@@ -178,6 +230,7 @@ import { publishNativeDiagnostics } from './admission.mjs';
 import { release } from 'node:os';
 import { join } from 'node:path';
 const scenario = ${JSON.stringify(scenario)};
+const signedIn = scenario.startsWith('profile-');
 const cleanupUnresolved = scenario==='cleanup-unresolved'||scenario==='client-state-log-cache-retained';
 import { NativeStop } from '../../core/internal/native-input.js';
 let recordCleanup;
@@ -196,14 +249,16 @@ const expectedResultSha256 = hash(canonical({content:[{type:'text',text:'leaf'}]
 let snapshotReadyResolve;
 export const snapshotReady=new Promise(resolve=>snapshotReadyResolve=resolve);
 export const nativeDefinitions = [{id:'controlled.claude.v1',client:'claude',state:'candidate',platform:{os:process.platform,arch:process.arch,execution:process.platform==='linux'&&/microsoft/i.test(release())?'wsl2':'native',osRelease:release()},clientVersions:['1.0.0'],executableNames:['node'],runtimeMembers:[],versionArgv:['--version'],sessionArgv:[],parserId:'controlled.claude.v1',identityAdapterId:'claude-oauth-otel.v1',credentialDestination:{root:'home',path:'oauth.json'},guardrails:[guard],guardrailsSha256:treeHash([guard]),lifecycleId:'test-controlled',isolation:{mechanism:'client-native',observerId:'test-controlled',documentation:[]},evidenceSha256:null}];
+if (signedIn) Object.assign(nativeDefinitions[0],{authenticationMode:'signed-in-profile',executableSha256:hash(readFileSync(process.execPath))});
 if(scenario==='admitted-default'){nativeDefinitions[0].state='admitted';nativeDefinitions[0].evidenceSha256='e'.repeat(64);}
 export function nativeBundledFixture() {return {id:'aihq.native-fixture.v1',client:'claude',adapterId:'controlled.claude.v1',outputTree,outputTreeSha256:treeHash(outputTree),instructions:[{root:'project',path:'INSTRUCTIONS.md',sha256:member.sha256,evidence:'marker',markerSha256:marker}],server:{name:'fixture',transport:'stdio',runtime:[],evidenceAdapterId:'aihq.fixture.v1',observation:'native',toolNames:['attest','query'],queryTool:'query',queryArguments:{node:'entry'},challenge:{mode:'argument',field:'challenge'},expectedResultSha256,expectedAnswer:'leaf'},manifestSha256:hash('controlled-bundled-manifest'),archiveSha256:null,scope:'bundled-mechanism',bytes:new Map([[member.path,fixture],[guard.member.path,guardrail]])};}
-export function nativeCapabilities(){return {lifecycle:scenario!=='known-managed',peerIdentity:true,credentialChannel:true};}
+export function nativeCapabilities(){return {lifecycle:scenario!=='known-managed',peerIdentity:!signedIn,credentialChannel:!signedIn,signedInProfile:signedIn};}
 export function nativeManagedRestriction(){return scenario==='known-managed';}
 export function nativeServerEvidenceAvailable(){return scenario!=='missing-client-and-server';}
 export async function resolveNativeClient(){if(scenario==='missing-client-and-server')return {outcome:'unavailable',reason:'client-absent'};return {executable:process.execPath,observedVersion:'1.0.0',argv:[],sha256:hash(readFileSync(process.execPath)),runtime:[]};}
 export function revalidateNativeClient(pin){return hash(readFileSync(pin.executable))===pin.sha256;}
-export async function captureNativeIdentity(binding){if(scenario==='identity-capture-refused')return {outcome:'unavailable',reason:'identity-binding-invalid'};return {credential:Buffer.from('{}'),expected:binding.expected,sourceIdentity:null};}
+export async function captureNativeIdentity(binding){if(signedIn)throw Error('signed-in mode cannot use credentials');if(scenario==='identity-capture-refused')return {outcome:'unavailable',reason:'identity-binding-invalid'};return {credential:Buffer.from('{}'),expected:binding.expected,sourceIdentity:null};}
+export async function captureSignedInProfile(binding,_definition,input){if(input.environment.CLAUDE_CONFIG_DIR)throw Error('profile must be passed privately to the adapter');return {profileRoot:binding.profileRoot,expected:{email:'controlled@example.test',organizationId:'22222222-2222-4222-8222-222222222222'},sourceIdentity:null};}
 let identityChecks=0;
 export function revalidateNativeIdentity(){identityChecks++;return scenario==='identity-recheck-refused'?false:scenario==='identity-pre-staging-refused'?identityChecks<2:true;}
 export async function protectNativeCell(){if(scenario==='staging-refused')return false;if(scenario==='protect-helper-cleanup-unresolved'){recordCleanup({confirmed:false,survivors:[{pid:65001,role:'helper'}]},performance.now());return false;}return true;}
@@ -219,7 +274,7 @@ const contracts = {
   'state-too-many': { home:Array.from({ length:17 }, (_, i) => tree('state-'+i)), project:[] },
   'state-inspector-missing': { home:[{ path:'client.json', exclusions:[], inspected:true }], project:[] },
 };
-export function nativeStatePaths(){return contracts[scenario] ?? harness.nativeStatePaths(harnessClient);}
+export function nativeStatePaths(){return signedIn?{home:[],project:[]}:contracts[scenario] ?? harness.nativeStatePaths(harnessClient);}
 export function inspectNativeState(_definition, input){return harness.inspectNativeState(harnessClient, input);}
 export function classifyNativePersistence(_definition, input){return harness.classifyNativePersistence(harnessClient, input);}
 export function publishNativePersistence(input){return harness.publishNativePersistence(input);}
@@ -278,7 +333,7 @@ function clientWrites(cell,index){
     'client-state-root-global':()=>writeState(cell.home,'.claude.json',globalState()),
   })[scenario]?.();
 }
-export function createNativeRuntime(_module,dependencies){recordCleanup=dependencies.recordCleanup;return {nativeDefinitions,nativeBundledFixture,nativeCapabilities,nativeManagedRestriction,nativeServerEvidenceAvailable,resolveNativeClient,revalidateNativeClient,captureNativeIdentity,revalidateNativeIdentity,protectNativeCell,nativeStatePaths,classifyNativePersistence,publishNativePersistence,...(scenario==='state-inspector-missing'?{}:{inspectNativeState}),startNativeSession};}
+export function createNativeRuntime(_module,dependencies){recordCleanup=dependencies.recordCleanup;return {nativeDefinitions,nativeBundledFixture,nativeCapabilities,nativeManagedRestriction,nativeServerEvidenceAvailable,resolveNativeClient,revalidateNativeClient,captureNativeIdentity,captureSignedInProfile,revalidateNativeIdentity,protectNativeCell,nativeStatePaths,classifyNativePersistence,publishNativePersistence,...(scenario==='state-inspector-missing'?{}:{inspectNativeState}),startNativeSession};}
 const childScript = ${JSON.stringify(`let raw='';process.stdin.setEncoding('utf8');process.stdin.on('data',v=>raw+=v);process.stdin.on('end',()=>{const x=JSON.parse(raw);if(x.ready)process.stdout.write(JSON.stringify({ready:true}));if(!x.wait||x.partial)process.stdout.write(JSON.stringify(x.observations));if(x.wait)return setTimeout(()=>{},60000);});`)};
 export async function startNativeSession(input){
   if(scenario==='pre-client-cleanup-unresolved')return {outcome:'unavailable',reason:'server-evidence-unavailable',cleanup:{confirmed:false,survivors:[{pid:65000,role:'helper'}]},cleanupStartedAt:performance.now()};
@@ -286,6 +341,11 @@ export async function startNativeSession(input){
   if(scenario.startsWith('model-')&&input.model!=='claude-opus-5-5')throw Error('The exact selected model must reach every launch');
   const child=spawn(process.execPath,['-e',childScript],{cwd:input.cell.project,env:input.environment,stdio:['pipe','pipe','pipe'],windowsHide:true});
   const observations={sessionId:scenario==='reused'?'controlled-session':'controlled-session-'+input.index,resumed:false,loading:'observed',restrictions:scenario==='managed'?'managed':'observed',authentication:scenario==='identity-conflict'?'conflict':'matched',discovery:{complete:true,clientTools:['attest','query'],serverList:true},instructions:{nativeSha256:[],attestations:[{markerSha256:scenario==='bad-attestation'?hash('wrong'):marker,challengeMatched:true,clientReceipt:true}],rejected:false,alternateRead:scenario==='later-read'},query:{correlated:true,challengeMatched:!scenario.startsWith('bad-challenge'),resultSha256:scenario.startsWith('bad-query')?hash('wrong'):expectedResultSha256,answerSha256:hash('leaf'),rejectedCalls:scenario==='early-query'||scenario.endsWith('-refused')},isolation:scenario==='hygiene'?'unobservable':'observed',serverPeerBound:true,usage:{turns:2,estimatedCostUsd:0.125},counts:{observedBytes:0,telemetryEvents:1,rpcMessages:3}};
+  if(signedIn){
+    if(input.identity.credential||input.guardrails.length||input.material.outputTree.length||input.model!=='claude-opus-5-5'||!input.prompt.endsWith(input.challenge))throw Error('wrong profile launch');
+    observations.modelObservation='matched';observations.profileChallengeMatched=true;
+    if(scenario!=='profile-no-first-uuid')observations.accountUuid=scenario==='profile-account-switch'&&input.index===2?'33333333-3333-4333-8333-333333333333':'11111111-1111-4111-8111-111111111111';
+  }
   if(scenario==='usage-missing'||scenario==='usage-missing-second'&&input.index===2)observations.usage=null;
   if(scenario.startsWith('model-'))observations.modelObservation=scenario.slice(6);
   if(scenario==='cost-depleted')observations.usage.estimatedCostUsd=2;
@@ -397,6 +457,19 @@ async function controlled(t, scenario, controls = {}, clock) {
   writeFileSync(join(native, 'runtime.mjs'), fixtureRuntime(scenario));
   const requestedRoot = join(directory, 'cells'); mkdirSync(requestedRoot);
   const sandboxRoot = realpathSync.native(requestedRoot);
+  if (scenario.startsWith('profile-')) {
+    const profileRoot = join(directory, 'synthetic-profile'); mkdirSync(profileRoot);
+    const sentinel = join(profileRoot, 'untouched.txt'); writeFileSync(sentinel, 'profile custody marker');
+    const { verifyClient } = await import(pathToFileURL(join(directory, 'dist/core/index.js')).href);
+    const result = await verifyClient({ schema: 'urn:aihq:core:native-verification-request:0.1.0', client: 'claude-code', model: 'claude-opus-5-5' },
+      { admission: 'candidate-smoke', maxTurns: 20, maxEstimatedCostUsd: 2,
+        sandboxRoot: scenario === 'profile-overlap' ? profileRoot : sandboxRoot, signedInProfile: { profileRoot } });
+    assert.equal(readFileSync(sentinel, 'utf8'), 'profile custody marker');
+    assert.deepEqual(validateFormat(result), { status: 'ok', schema: result.schema });
+    for (const privateValue of [profileRoot, 'controlled@example.test', identity.expected.accountUuid, identity.expected.organizationId])
+      assert.ok(!JSON.stringify(result).includes(privateValue));
+    return result;
+  }
   writeFileSync(join(directory, 'entry.mjs'), "import { verifyNative } from './dist/core/native-verification.js'; export const verifyNativeClient = (request, controls) => verifyNative(request, controls, { bundleSchema: 'urn:aihq:core:native-verification-bundle:1.0.0' });\nexport { snapshotReady, setCleanupClock } from './dist/harness/native/runtime.mjs';\n");
   const api = await import(pathToFileURL(join(directory, 'entry.mjs')).href);
   if (clock) {
@@ -684,7 +757,7 @@ test('missing executable remains observable when the fixed server adapter is una
 });
 // The installed Harness runtime and its real bundled fixture, behind the public verifier. Only the host match is
 // retargeted so each registered definition is reached on this machine; no client is resolved or launched.
-async function installedFixture(t, definitionId, parserId, resolved = { outcome: 'unavailable', reason: 'client-absent' }) {
+async function installedFixture(t, definitionId, parserId, resolved = { outcome: 'unavailable', reason: 'client-absent' }, profile = false) {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'aih-installed-native-')));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = fileURLToPath(new URL('../', import.meta.url));
@@ -708,18 +781,21 @@ export function createNativeRuntime(_module, dependencies) {
   writeFileSync(join(directory, 'entry.mjs'), "import { verifyNative } from './dist/core/native-verification.js'; export const verifyNativeClient = (request, controls) => verifyNative(request, controls, { bundleSchema: 'urn:aihq:core:native-verification-bundle:1.0.0' });\n");
   const api = await import(pathToFileURL(join(directory, 'entry.mjs')).href);
   const cells = join(directory, 'cells'); mkdirSync(cells);
-  const result = await api.verifyNativeClient(request, { admission: 'candidate-smoke', sandboxRoot: realpathSync.native(cells) });
+  const result = await api.verifyNativeClient(request, { admission: 'candidate-smoke', sandboxRoot: realpathSync.native(cells),
+    ...(profile ? { signedInProfile: { profileRoot: 'C:\\fixture-verification-profile' }, model: 'claude-opus-5-5',
+      maxTurns: 8, maxEstimatedCostUsd: 1 } : {}) });
   assert.deepEqual(validateNativeVerificationResult(result).diagnostics, []);
   return result;
 }
 const { bundledNativeFixtures, nativeVerificationDefinitions } = await import(new URL('../dist/harness/native/contracts.mjs', import.meta.url).href);
 for (const definition of nativeVerificationDefinitions) {
   test(`the shared bundled fixture reaches host presence for ${definition.id}`, async t => {
-    const result = await installedFixture(t, definition.id);
+    const profile = definition.authenticationMode === 'signed-in-profile';
+    const result = await installedFixture(t, definition.id, undefined, undefined, profile);
     const rows = result.stages.map(({ id, outcome, reason }) => ({ id, outcome, reason }));
     assert.deepEqual(rows.slice(0, 2), [{ id: 'fixture-integrity', outcome: 'passed', reason: 'observed' },
       { id: 'host-presence', outcome: 'unavailable', reason: 'client-absent' }], JSON.stringify(rows));
-    assert.equal(result.adapter.id, definition.id); assert.equal(result.proofScope, 'bundled-mechanism');
+    assert.equal(result.adapter.id, definition.id); assert.equal(result.proofScope, profile ? 'none' : 'bundled-mechanism');
     assert.equal(result.stages[0].evidence.sha256, bundledNativeFixtures[0].manifestSha256);
     assert.equal(result.sessions.length, 0); assert.equal(result.cleanup.files, 'not-created');
   });

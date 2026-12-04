@@ -16,7 +16,7 @@ export const nativeReasons = new Set(['schema-id', 'request-field', 'controls-fi
   'configuration-not-loaded', 'managed-restriction', 'guardrail-path-conflict', 'restriction-unobservable', 'identity-session-mismatch', 'identity-conflict', 'tools-not-discovered',
   'server-evidence-unavailable', 'instructions-not-loaded', 'instruction-attestation-unobservable', 'instruction-attestation-mismatch', 'instruction-source-ambiguous',
   'query-challenge-mismatch', 'query-answer-mismatch', 'configuration-changed', 'isolation-unobserved', 'isolation-violated', 'observed', 'before-session-2', 'after-session-2',
-  'model-mismatch', 'model-unobservable',
+  'model-mismatch', 'model-unobservable', 'not-in-profile-scope', 'profile-challenge-mismatch', 'profile-challenge-unobservable',
   'cancelled', 'budget-exhausted', 'limit-exceeded', 'native-internal', 'not-run-after-failure', 'not-run-after-restriction', 'not-run-after-unavailable', 'termination-unresolved', 'cleanup-unresolved', 'wsl-interop-fixed-binary']);
 export class NativeStop extends Error {
   constructor(readonly reason: string, readonly outcome: 'failed' | 'unsupported' | 'unavailable' | 'restricted' = 'unavailable',
@@ -79,6 +79,10 @@ function closed(value: unknown, keys: string[], reason: string): Record<string, 
   return value as Record<string, unknown>;
 }
 function path(value: unknown): boolean { return typeof value === 'string' && value.length > 0 && value.length <= 4096 && !value.includes('\0') && isAbsolute(value) && !value.startsWith('\\\\'); }
+function profilePath(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 3 && value.length <= 4096 && /^[a-z]:[\\/]/i.test(value) &&
+    !/[:*?"<>|\x00-\x1f]/.test(value.slice(2));
+}
 function digest(value: unknown): boolean { return typeof value === 'string' && hash.test(value); }
 function length(value: unknown, maximum: number): boolean { return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= maximum; }
 export function validateNativeControls(value: unknown, request: Record<string, unknown>): NativeVerificationControls {
@@ -99,7 +103,8 @@ export function validateNativeControls(value: unknown, request: Record<string, u
     }
     assertStrictJsonValueV1(json, 'native controls');
     if (Buffer.byteLength(canonicalJson(json)) > 65536) throw new NativeStop('strict-json');
-    const controls = closed(json, ['budgetMs', 'maxTurns', 'maxEstimatedCostUsd', 'model', 'sandboxRoot', 'admission', 'testIdentity', 'configurationSources'], 'controls-field');
+    const controls = closed(json, ['budgetMs', 'maxTurns', 'maxEstimatedCostUsd', 'model', 'sandboxRoot', 'admission', 'testIdentity',
+      'signedInProfile', 'configurationSources'], 'controls-field');
     if (Object.hasOwn(controls, 'model') && (!validClaudeModelId(controls.model) || Object.hasOwn(request, 'model')))
       throw new NativeStop('controls-field');
     if (Object.hasOwn(controls, 'budgetMs') && !(length(controls.budgetMs, 600000) && Number(controls.budgetMs) >= 1000)) throw new NativeStop('budget-invalid');
@@ -113,6 +118,19 @@ export function validateNativeControls(value: unknown, request: Record<string, u
         (maxTurns === undefined) !== (cost === undefined)) throw new NativeStop('finite-limits-invalid');
     if (Object.hasOwn(controls, 'sandboxRoot') && !path(controls.sandboxRoot)) throw new NativeStop('path-invalid');
     if (Object.hasOwn(controls, 'admission') && !['admitted', 'candidate-smoke'].includes(controls.admission as string)) throw new NativeStop('controls-field');
+    const configuration = request.configuration as Record<string, unknown> | undefined;
+    if (Object.hasOwn(controls, 'signedInProfile')) {
+      if (controls.admission !== 'candidate-smoke' || request.client !== 'claude' || Object.hasOwn(controls, 'testIdentity') ||
+          configuration?.kind === 'supplied') throw new NativeStop('binding-invalid');
+      if (!validClaudeModelId(controls.model ?? request.model)) throw new NativeStop('controls-field');
+      if (maxTurns === undefined || cost === undefined) throw new NativeStop('finite-limits-invalid');
+      const binding = closed(controls.signedInProfile, ['profileRoot', 'expected'], 'binding-invalid');
+      if (Object.hasOwn(binding, 'expected')) {
+        const expected = closed(binding.expected, ['accountUuid', 'organizationId'], 'binding-invalid');
+        if (![expected.accountUuid, expected.organizationId].every(v => typeof v === 'string' && uuid.test(v))) throw new NativeStop('binding-invalid');
+      }
+      if (!profilePath(binding.profileRoot)) throw new NativeStop('path-invalid');
+    }
     if (Object.hasOwn(controls, 'testIdentity')) {
       const binding = closed(controls.testIdentity, ['adapterId', 'provisionedRoot', 'manifestSha256', 'expected'], 'binding-invalid');
       const expected = closed(binding.expected, ['accountUuid', 'organizationId'], 'binding-invalid');
@@ -120,7 +138,6 @@ export function validateNativeControls(value: unknown, request: Record<string, u
         ![expected.accountUuid, expected.organizationId].every(v => typeof v === 'string' && uuid.test(v))) throw new NativeStop('binding-invalid');
       if (!path(binding.provisionedRoot)) throw new NativeStop('path-invalid');
     }
-    const configuration = request.configuration as Record<string, unknown> | undefined;
     if (configuration?.kind === 'supplied') {
       const sources = closed(controls.configurationSources, [configuration.input as string], 'binding-invalid');
       if (Object.keys(sources).length !== 1 || !id.test(configuration.input as string)) throw new NativeStop('binding-invalid');
