@@ -112,7 +112,7 @@ export function evaluateServerEvidence(frames: unknown[], spec: ServerEvidenceSp
 export function serverEvidenceSpec(resolved: ResolvedFixture): ServerEvidenceSpec;
 
 export type ClaudeStreamOptions = { serverName: string; attestTool: string; queryTool: string; expectedAnswer: string; markerSha256: string;
-  challenge: string; maxBytes?: number; maxRecordBytes?: number };
+  challenge: string; expectedModel?: string; maxBytes?: number; maxRecordBytes?: number };
 export type NativeErrorClass = 'none' | 'authentication' | 'forbidden' | 'rate-limit' | 'overloaded' | 'network' | 'other';
 export type ClaudeStreamObservation = { status: 'ok' | 'limit-exceeded' | 'malformed'; bytes: number; records: number; sessionId: string | null;
   sessionIdConsistent: boolean; serverStatus: 'connected' | 'pending' | 'failed' | 'needs-auth' | 'disabled' | 'absent' | 'other' | null;
@@ -121,6 +121,7 @@ export type ClaudeStreamObservation = { status: 'ok' | 'limit-exceeded' | 'malfo
   errorClass: NativeErrorClass;
   resultLimitReason: 'turn-limit-exhausted' | 'estimated-cost-limit-exhausted' | null;
   resultUsageInvalid: boolean;
+  modelObservation?: 'matched' | 'mismatch' | 'unobservable';
   usage: { turns: number; estimatedCostUsd: number } | null;
   unselectedTools: number; unselectedToolUses: { name: string; permitted: boolean; beforeAttestation: boolean }[] };
 export function createClaudeStreamParser(options: ClaudeStreamOptions): { push(chunk: Uint8Array | string): void; snapshot(): ClaudeStreamObservation; finish(): ClaudeStreamObservation };

@@ -64,8 +64,12 @@ test('the bundled definitions expose the same candidates under registry id claud
   }
   assert.deepEqual(nativeClientDefinitions.map(definition => [definition.id, definition.state, definition.evidenceSha256]), [
     ['claude-win32-x64-2.1.285', 'candidate', null],
-    ['claude-linux-x64-wsl2-srt-2.1.285-wsl-3.0.5.0', 'candidate', null]
+    ['claude-linux-x64-wsl2-srt-2.1.285-wsl-3.0.5.0', 'candidate', null],
+    ['claude-win32-x64-2.1.285-signed-in-profile', 'candidate', null]
   ]);
+  const profile = nativeClientDefinitions.find(definition => definition.authenticationMode === 'signed-in-profile');
+  assert.ok(profile);
+  assert.equal(validateFormat({ ...profile, executableSha256: 'e'.repeat(64) }).status, 'invalid');
   const historical = JSON.parse(readFileSync(new URL('./fixtures/native-linux-historical-admission.json', import.meta.url), 'utf8'));
   const old = { ...historical, schema: 'urn:aihq:core:native-verification-definition:0.1.0', client: 'claude-code' };
   assert.deepEqual(validateFormat(old), { status: 'ok', schema: old.schema });
@@ -125,10 +129,78 @@ test('verifyClient reports invalid requests with structured diagnostics', async 
   assert.equal(controls.status, 'invalid');
 });
 
+test('verifyClient takes an explicit full Claude model ID from one input and leaves defaults unchanged', async () => {
+  const model = 'claude-opus-5-5';
+  assert.deepEqual(validateFormat({ schema: REQUEST, client: 'claude-code', model }), { status: 'ok', schema: REQUEST });
+  for (const alias of ['opus', 'claude-opus', '--settings=other', 'claude-opus-5-5\n'])
+    assert.equal((await verifyClient({ schema: REQUEST, client: 'claude-code', model: alias })).status, 'invalid');
+  assert.equal((await verifyClient({ schema: REQUEST, client: 'claude-code', model }, { model })).status, 'invalid');
+  if (expectedClaude) {
+    const selected = await verifyClient({ schema: REQUEST, client: 'claude-code' }, { model });
+    refused(selected, expectedClaude);
+    assert.equal(selected.client.requestedModel, model);
+    assert.equal((await verifyClient({ schema: REQUEST, client: 'claude-code' })).client.requestedModel, undefined);
+  }
+});
+
 function run(args, root) {
   return spawnSync(process.execPath, [cli, 'verify-client', ...args], { cwd: root, encoding: 'utf8',
     env: { ...process.env, HOME: root, USERPROFILE: root }, windowsHide: true, timeout: 60_000 });
 }
+
+test('aih verify-client only routes a signed-in profile with explicit candidate admission', t => {
+  const root = mkdtempSync(join(tmpdir(), 'aih-profile-controls-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bindings = join(root, 'bindings.json');
+  const profileRoot = 'C:\\verification-only-profile';
+  const expected = { accountUuid: '11111111-1111-4111-8111-111111111111', organizationId: '22222222-2222-4222-8222-222222222222' };
+  writeFileSync(bindings, JSON.stringify({ signedInProfile: { profileRoot, expected } }));
+  const output = run(['claude-code', '--host-bindings', bindings, '--model', 'claude-opus-5-5', '--max-turns', '4', '--max-estimated-cost-usd', '1', '--json'], root);
+  assert.equal(output.status, 2, output.stderr);
+  const result = JSON.parse(output.stdout);
+  assert.equal(result.status, 'invalid');
+  assert.equal(result.diagnostics[0].reason, 'binding-invalid');
+  assert.deepEqual(result.sessions, []);
+  assert.ok(!output.stdout.includes(expected.accountUuid));
+  assert.ok(!output.stdout.includes(expected.organizationId));
+  assert.ok(!output.stdout.includes('verification-only-profile'));
+  assert.deepEqual(validateFormat(result), { status: 'ok', schema: RESULT });
+  const shorthand = run(['claude-code', '--signed-in-profile', profileRoot, '--model', 'claude-opus-5-5', '--max-turns', '4', '--max-estimated-cost-usd', '1', '--json'], root);
+  assert.equal(shorthand.status, 2, shorthand.stderr);
+  assert.equal(JSON.parse(shorthand.stdout).diagnostics[0].reason, 'binding-invalid');
+  const duplicate = run(['claude-code', '--candidate-smoke', '--signed-in-profile', profileRoot, '--host-bindings', bindings,
+    '--model', 'claude-opus-5-5', '--max-turns', '4', '--max-estimated-cost-usd', '1', '--json'], root);
+  assert.equal(duplicate.status, 2, duplicate.stderr);
+  assert.equal(JSON.parse(duplicate.stdout).diagnostics[0].reason, 'binding-invalid');
+});
+
+test('verifyClient accepts the explicit profile before host work and refuses ambiguous or incomplete opt-ins', async () => {
+  const profileRoot = 'C:\\verification-only-profile';
+  const input = { schema: REQUEST, client: 'claude-code', model: 'claude-opus-5-5', maxTurns: 4, maxEstimatedCostUsd: 1 };
+  const controls = { signedInProfile: { profileRoot }, admission: 'candidate-smoke', signal: AbortSignal.abort() };
+  const result = await verifyClient(input, controls);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.completion, 'cancelled');
+  assert.equal(result.authenticationMode, 'signed-in-profile');
+  assert.equal(result.profileVerification, 'unverified');
+  assert.deepEqual(result.sessions, []);
+  assert.deepEqual(validateFormat(result), { status: 'ok', schema: RESULT });
+  for (const [request, host, reason] of [
+    [input, { ...controls, testIdentity: {} }, 'binding-invalid'],
+    [input, { ...controls, signedInProfile: { profileRoot, expected: { accountUuid: 'invalid' } } }, 'binding-invalid'],
+    [input, { ...controls, signedInProfile: { profileRoot: '\\\\server\\share' } }, 'path-invalid'],
+    [{ ...input, model: undefined }, controls, 'controls-field'],
+    [{ schema: REQUEST, client: 'claude-code', model: input.model }, controls, 'finite-limits-invalid']
+  ]) {
+    // Omit optional request properties entirely when they are absent.
+    const plain = Object.fromEntries(Object.entries(request).filter(([, value]) => value !== undefined));
+    const refused = await verifyClient(plain, host);
+    assert.equal(refused.status, 'invalid');
+    assert.equal(refused.diagnostics[0].reason, reason);
+    assert.deepEqual(refused.sessions, []);
+  }
+});
+
 test('aih verify-client selects by id or alias and exits per 14.1', t => {
   const root = mkdtempSync(join(tmpdir(), 'aih-verify-client-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

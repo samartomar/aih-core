@@ -9,9 +9,12 @@ import { CREDENTIAL_DESTINATION } from "./identity.mjs";
 import { publishNativeAdmission, publishNativeDiagnostics, publishNativePersistenceDiagnostics } from './admission.mjs';
 import { deriveClaudeGuardrails } from './guardrails.mjs';
 import { createPersistenceDiagnosticClassifier } from './persistence-diagnostics.mjs';
+import { createWindowsProfileRuntime } from './profile-session.mjs';
+import { observeWindowsSignInProfile } from './windows-profile.mjs';
 const sameWindowsPath = (a, b) => typeof a === "string" && typeof b === "string" && win32.isAbsolute(a) && win32.isAbsolute(b) && win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase();
 const pathKey = value => process.platform === 'win32' ? value.toLowerCase() : value;
 const linuxVendor = definition => definition.platform.os === 'linux' && definition.lifecycleId === 'linux-srt.v1' && definition.isolation?.mechanism === 'vendor-runtime';
+const signedIn = definition => definition.authenticationMode === 'signed-in-profile';
 const ENTRY_MARKER = "--aihq-native-absolute-entry";
 const MAX_PINNED_BYTES = 256 * 1024 * 1024;
 // `handle` is a started lifecycle handle or, when no client was started, the prepared context. The race
@@ -37,13 +40,16 @@ function createNativeRuntime(module, dependencies) {
     if (result?.cleanup) dependencies.recordCleanup?.(result.cleanup, result.cleanupStartedAt);
     return result;
   };
+  const profileRuntime = createWindowsProfileRuntime(module, { terminateBounded, observeFacility });
+  const profiles = new WeakMap();
   const definitions = module.nativeVerificationDefinitions.filter(definition =>
     definition.state !== 'admitted' || isActiveNativeAdmission(definition));
   const adapters = new Set(["claude-stream-json.v1"]);
   const identitiesSupported = new Set(["claude-oauth-otel.v1"]);
   const identities = new WeakMap();
   const linuxClients = new WeakMap();
-  const managedPolicy = definition => linuxVendor(definition) ? module.observeLinuxNativePolicy(definition.platform.execution) : module.observeClaudeManagedSettings();
+  const managedPolicy = definition => linuxVendor(definition) ? module.observeLinuxNativePolicy(definition.platform.execution)
+    : module.observeClaudeManagedSettings(signedIn(definition) ? { forbidManagedMcp: true } : undefined);
   const checkTime = (input) => {
     if (input.signal?.aborted) throw new NativeStop("cancelled");
     if (performance.now() >= input.deadline) throw new NativeStop("budget-exhausted");
@@ -186,7 +192,8 @@ function createNativeRuntime(module, dependencies) {
       capabilities: {
         lifecycle: available,
         peerIdentity: available && (windows || linux) && !lifecycle.missing && typeof module.prepareLifecycleContext === "function",
-        credentialChannel: available && (windows || linux) && credentialChannelSupported(definition),
+        credentialChannel: !signedIn(definition) && available && (windows || linux) && credentialChannelSupported(definition),
+        ...(signedIn(definition) ? { signedInProfile: available && windows && typeof module.prepareLifecycleContext === 'function' } : {}),
         ...!available ? { reason: lifecycle?.reason ?? "termination-unresolved" } : {}
       }
     };
@@ -229,6 +236,8 @@ function createNativeRuntime(module, dependencies) {
       checkTime(input);
       if (client.status !== "pinned") return { outcome: "unavailable", reason: client.reason };
       if (client.byteLength > 256 * 1024 * 1024) return { outcome: "unavailable", reason: "limit-exceeded" };
+      if (signedIn(definition) && (!module.validateNativeVerificationDefinition(definition).valid ||
+          client.sha256 !== definition.executableSha256)) return { outcome: 'failed', reason: 'executable-changed' };
       const { lifecycle, capabilities } = await observeCapabilities(definition, input);
       checkTime(input);
       if (lifecycle?.status !== "available") return lifecycle?.reason === "platform-unsupported" || !lifecycle?.reason ? { outcome: "unsupported", reason: "platform-unsupported" } : { outcome: "unavailable", reason: facilityReason(lifecycle.reason, "termination-unresolved") };
@@ -320,6 +329,7 @@ function createNativeRuntime(module, dependencies) {
         return {
           executable: client.path,
           sha256: client.sha256,
+          ...(signedIn(definition) ? { byteLength: client.byteLength } : {}),
           observedVersion: version,
           argv: [client.path, ...definition.sessionArgv],
           runtime: [{ path: process.execPath, sha256: nodeSha256 }],
@@ -352,8 +362,35 @@ function createNativeRuntime(module, dependencies) {
       identities.set(identity, captured);
       return identity;
     },
+    async captureSignedInProfile(binding, definition, input) {
+      checkTime(input);
+      if (!signedIn(definition) || !(await runtime.nativeCapabilities(definition, input)).signedInProfile)
+        return { outcome: 'unsupported', reason: 'authentication-channel-unsupported' };
+      if (managedPolicy(definition).outcome !== 'file-sources-clear')
+        return { outcome: 'unavailable', reason: 'restriction-unobservable' };
+      const source = await observeWindowsSignInProfile(binding.profileRoot, input);
+      checkTime(input);
+      if (!source) return { outcome: 'unavailable', reason: 'identity-binding-invalid' };
+      const checkProfile = async () => {
+        const current = await observeWindowsSignInProfile(binding.profileRoot, input);
+        return current?.dev === source.dev && current.ino === source.ino;
+      };
+      const result = await profileRuntime.status({ ...input, definition, checkProfile }, binding.profileRoot, binding.expected);
+      if (!result.anchor) return result;
+      const identity = { profileRoot: binding.profileRoot, expected: result.anchor, sourceIdentity: null };
+      profiles.set(identity, { ...source, deadline: input.deadline, signal: input.signal });
+      if (!await runtime.revalidateNativeIdentity(identity, { check: () => checkTime(input) }))
+        return { outcome: 'unavailable', reason: 'identity-binding-invalid' };
+      return identity;
+    },
     async revalidateNativeIdentity(identity, input) {
       input.check();
+      const selected = profiles.get(identity);
+      if (selected) {
+        const current = await observeWindowsSignInProfile(identity.profileRoot, selected);
+        input.check();
+        return current?.dev === selected.dev && current.ino === selected.ino;
+      }
       const captured = identities.get(identity);
       const same = captured ? await captured.recheck() : false;
       input.check();
@@ -382,9 +419,17 @@ function createNativeRuntime(module, dependencies) {
       checkTime(input);
       if (input.definition.state === 'admitted' && !isActiveNativeAdmission(input.definition))
         return { outcome: 'unsupported', reason: 'cell-not-admitted' };
+      if (signedIn(input.definition)) {
+        if (!profiles.has(input.identity) || !module.validateNativeVerificationDefinition(input.definition).valid)
+          return { outcome: 'unavailable', reason: 'identity-binding-invalid' };
+        if (managedPolicy(input.definition).outcome !== 'file-sources-clear')
+          return { outcome: 'unavailable', reason: 'restriction-unobservable' };
+        return profileRuntime.session({ ...input,
+          checkProfile: () => runtime.revalidateNativeIdentity(input.identity, { check: () => checkTime(input) }) });
+      }
       let sessionArgv;
-      try { sessionArgv = claudeSessionArgv(input.definition.sessionArgv, input.limits); }
-      catch { return { outcome: 'unavailable', reason: 'finite-limits-required' }; }
+      try { sessionArgv = claudeSessionArgv(input.definition.sessionArgv, input.limits, input.model); }
+      catch (error) { return { outcome: 'unavailable', reason: error.message === 'model-unobservable' ? error.message : 'finite-limits-required' }; }
       if (!adapters.has(input.definition.parserId) || !identitiesSupported.has(input.definition.identityAdapterId) || input.definition.client !== "claude") return { outcome: "unsupported", reason: "client-unsupported" };
       if (runtime.nativeManagedRestriction?.(input.definition)) return { outcome: "restricted", reason: "managed-restriction" };
       const linux = linuxVendor(input.definition);
@@ -540,7 +585,7 @@ function createNativeRuntime(module, dependencies) {
         }
         checkTime(input);
         const challenge = channel.challenge;
-        const options = module.claudeStreamOptions(resolved, challenge);
+        const options = { ...module.claudeStreamOptions(resolved, challenge), ...(input.model ? { expectedModel: input.model } : {}) };
         const parsers = input.material.instructions.map((value) => module.createClaudeStreamParser({ ...options, markerSha256: value.markerSha256 }));
         const launchedAtMs = Date.now();
         diagnosticsSnapshot = () => ({ collector: telemetryFinal?.stats ?? collector.snapshot({ launchedAtMs, closedAtMs: Date.now() }).stats,
@@ -578,6 +623,7 @@ function createNativeRuntime(module, dependencies) {
               (unreliableResult ? 'usage-unavailable' : stream.resultLimitReason) ?? (streams.some(value => value.status === "limit-exceeded") || stream.status === "limit-exceeded" || evidence?.violation === "limit-exceeded" || telemetryResult.reason === "limit-exceeded" ? "limit-exceeded" : stream.status === "malformed" ? "session-identity-unobservable" : undefined);
             const observation = {
               usage: reliableUsage,
+              ...(input.model ? { modelObservation: stream.modelObservation } : {}),
               sessionId: stream.sessionIdConsistent ? stream.sessionId : null,
               resumed: false,
               loading: row("loading-mode")?.outcome === "passed" ? "observed" : row("loading-mode")?.reason === "configuration-not-loaded" ? "not-loaded" : "unobservable",
@@ -702,6 +748,7 @@ function createNativeRuntime(module, dependencies) {
           }
           const observed = snapshot();
           if (observed.restrictions === 'managed') void stop('managed-restriction');
+          else if (observed.modelObservation === 'mismatch') void stop('model-mismatch');
           else if (observed.sessionId && observed.authentication === 'conflict') void stop('identity-conflict');
           else if (observed.failure) void stop(observed.failure.reason);
         }, 20);
@@ -744,6 +791,7 @@ function createNativeRuntime(module, dependencies) {
     },
     // Only the fixed ordinary state of a supported Claude definition; never configuration or instruction surfaces.
     nativeStatePaths(definition) {
+      if (signedIn(definition)) return { home: [], project: [] };
       const supported = definition?.client === "claude" && adapters.has(definition.parserId);
       const copy = (entries) => supported ? entries.map((entry) => ({ path: entry.path, exclusions: [...entry.exclusions], inspected: entry.inspected, ...(entry.kind ? { kind: entry.kind } : {}) })) : [];
       return { home: copy(claudeStatePaths.home), project: copy(claudeStatePaths.project) };

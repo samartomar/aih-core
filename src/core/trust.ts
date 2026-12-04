@@ -20,6 +20,7 @@ import { readTrustCustody, readPendingTrust, pendingEntries, custodyParticipant,
 import { memberKey } from './internal/recipe-lifecycle.js';
 import { resolveTrustPath, type TrustPath } from './internal/trust-path.js';
 import { joinSessionParticipant } from './internal/macos-session-custody.js';
+import { bindWindowsTrustRecipe } from './internal/windows-trust-environment.js';
 import type { TrustEngineParticipant } from './internal/trust-participant.js';
 import type { Diagnostic, Recipe } from './types.js';
 import type { TrustRepairRequest, CertificateExportRequest, TrustSources, TrustInputs,
@@ -456,6 +457,8 @@ export async function prepareTrust(input: Request, controls: HostControls = {},
       inputs.trust.targets = targetIds.map(t => ({ ...unavailableTarget(t,'file','supplied-file-route'),admission:'admitted',reason:null,
         verification:{ status:request.network === 'off' ? 'skipped':'planned',reason:request.network === 'off' ? 'network-off':'client-check-planned',checkIds:definition.offlineVerification.filter(v => v.target === t).map(v => `trust/${v.checkId}`) } }));
     }
+    const windowsEnvironment = !isExport && variant ? bindWindowsTrustRecipe(recipe, managementId, output.path, variant.recipeRef, observations) : undefined;
+    if (windowsEnvironment) Object.assign(privateBindings, windowsEnvironment.bindings);
     const requestSha256 = hash(request);
     const capturedMaterial = material;
     const renderedSha256 = rendered ? renderIdentity(rendered) : null;
@@ -477,6 +480,7 @@ export async function prepareTrust(input: Request, controls: HostControls = {},
         for (const staged of capturedMaterial.files)
           if (!pinsMatch(staged.pins) || sha256(readRegularFile(staged.path,{maxBytes:OUTPUT_BYTES}) ?? Buffer.alloc(0)) !== staged.sha256) throw new Error('review-stale');
         if (!isExport && variant) {
+          windowsEnvironment?.recheck();
           const live=assessRepairObservations({id,managedPath:output.path,variantRef:variant.recipeRef,observations:observeRepair(id,targetIds,variant.recipeRef)});
           if (live.length !== observations.length || live.some((o,i) => o.id !== observations[i]?.id || ![observations[i]?.raw,observations[i]?.expectedRaw].includes(o.raw))) throw new Error('review-stale');
           // Only engine-committed writes advance expectations; external changes remain stale.
@@ -532,7 +536,7 @@ export async function prepareTrust(input: Request, controls: HostControls = {},
       custody:image.digest,discovery:discovery.binding,recipeIdentity:entries[0]!.recipeIdentity,rendered:renderedSha256,
       configs:Object.fromEntries(Object.entries(configs).map(([key,item]) => [key,{ sha256:item.sha256,pins:item.pins }])),absences,
       executables:Object.fromEntries(Object.entries(executables).map(([key,item]) => [key,{ path:item.path,launchPath:item.launchPath,sha256:item.sha256 }])),
-      observations:observations.map(o => ({id:o.id,sha256:sha256(o.raw)})) });
+      observations:observations.map(o => ({id:o.id,sha256:sha256(o.raw)})), windowsEnvironment:windowsEnvironment?.binding ?? null });
     if (recipe.schema === 'urn:aihq:core:recipe:1.2.0') review.schema = 'urn:aihq:core:prepared-work:1.4.0';
     review.operations = prepared.review.operations; review.conflicts = prepared.review.conflicts; review.omissions = prepared.review.omissions;
     const { reviewDigest:_digest,...content } = review; review.reviewDigest = hash({ review:content,policyDigest:prepared.review.reviewDigest });

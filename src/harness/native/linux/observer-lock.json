@@ -8,8 +8,8 @@
     },
     {
       "name": "contracts.mjs",
-      "byteLength": 20132,
-      "sha256": "4dee6f2ffec796d0c0aea100d2a57b6c5d3a5ff74708a9574986273a3515de51"
+      "byteLength": 21028,
+      "sha256": "ba8a6be8b941c43ba0237f84f80bc6e39828442efd880fac72ac89585880e27b"
     },
     {
       "name": "fixture-data.mjs",

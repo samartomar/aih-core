@@ -12,12 +12,13 @@ import { prepareManagedRemovals, prepareRepairRemoval, specialCustodyIds } from 
 import type { RemovalMember as EngineRemovalMember } from '../removal-types.js';
 import { repairIndex } from '../../harness/contracts.mjs';
 import { windowsUserEnvironmentKept } from '../../harness/runtime.mjs';
+import { reviewWindowsTrustRemoval, windowsTrustInput, windowsTrustTransition, windowsTrustReadback } from '../internal/windows-trust-environment.js';
 import { deepFreezeStrictJsonV1 } from '../internal/strict-json.js';
 import { projectRoot } from '../internal/host-files.js';
 import { forgetProvenState, readOwnership } from '../internal/state.js';
 import { register, type ProgramCheck, type StepRef } from './handles.js';
 import { claimIdentity } from '../internal/recipe-lifecycle.js';
-import { prepareSwitchOff, switchOffClaims, switchOffId } from './switch-off.js';
+import { pluginSkillAdmission, prepareSwitchOff, switchOffClaims, switchOffId } from './switch-off.js';
 import { switchOffRoute } from '../../harness/cli-facts.mjs';
 import { prepare as prepareEngine } from '../recipe-engine.js';
 import { argumentsRunnable, resolveProgram } from '../internal/approved-process.js';
@@ -25,7 +26,7 @@ import { operationKey } from '../internal/operation-key.js';
 import type { PreparedHandle } from '../host-types.js';
 import type { ExecutionPolicy, Recipe } from '../types.js';
 import { FAILURE_RULE, digestOf, engineControls, launcherReview, pinnedCommand, planControls, problemsOf, shimRefusal } from './prepare.js';
-import { enterpriseContext } from '../enterprise/plan.js';
+import { enterpriseContext, type Enterprise } from '../enterprise/plan.js';
 import { admitRemovals, obligations } from '../enterprise/admission.js';
 import { denialReason, organizationReview, placeClaims, projected } from '../enterprise/host.js';
 import type { ItemRunOutcome, PlanItemFacts } from '../internal/custody-items.js';
@@ -264,7 +265,7 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
       // The item's switch-off (C45) is reviewed on its own: one entry, one marked block.
       if (entry.origin !== undefined || entry.clis !== undefined) return invalid(`/removals/${index}`, 'switch-off', 'A switch-off names only `{ managementId, item }`.');
       if (removals.length !== 1) return invalid('/removals', 'switch-off-alone', 'A switch-off is prepared on its own.');
-      return switchOff(entry.managementId, resolution.item, located.scope as 'project' | 'user', located.anchor, options);
+      return switchOff(entry.managementId, resolution.item, scope, scope === 'user' ? home : located.anchor, options, enterprise, located.project);
     }
     if (entry.item !== undefined && !resolution) {
       if (typeof entry.item !== 'string' || !ID.test(entry.item)) return invalid(`/removals/${index}/item`, 'item', 'An item is named by its id.');
@@ -287,7 +288,7 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   }
   // Removing a whole plugin also removes the switch-offs of its items: nothing is left to switch off (C45).
   if (scope === 'user') for (const selector of [...selectors])
-    for (const item of switchOffClaims(located.anchor, selector.managementId))
+    for (const item of switchOffClaims(home, selector.managementId))
       if (!selectors.some(other => other.managementId === item)) selectors.push({ index: -1 - selectors.length, managementId: item, engineIds: [item] });
   const engineOwner = new Map(selectors.flatMap(selector => selector.engineIds.map(id => [id, selector.managementId] as const)));
   const merged = (engineEntries: RemovalEntry[]): RemovalEntry[] => {
@@ -359,7 +360,12 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   // Program steps (C30): a tool-command's saved restore command (filled with its prior value) and readback run here; the rest can't be undone, and say so.
   const commands = releasing.flatMap(entry => (facts.get(`${scope}\0${entry.managementId}`)?.programs ?? [])
     .map(program => ({ managementId: engineOwner.get(entry.managementId)!, program })));
-  const program = plugins.length || commands.length ? await prepareProgramRemoval(plugins, scope, located.anchor, options, commands) : undefined;
+  let windowsRestore: ReturnType<typeof reviewWindowsTrustRemoval>;
+  try { windowsRestore = scope === 'user' && singleCustody !== undefined ? reviewWindowsTrustRemoval(singleCustody) : undefined; }
+  catch { return { status: 'refused', code: 'home-unavailable', reason: 'Core could not verify the protected Windows user environment record.' }; }
+  const program = windowsRestore?.changes.length && singleCustody !== undefined ?
+    await prepareWindowsTrustRestoration(publicManagementId(singleCustody), located.anchor, options, windowsRestore) :
+    plugins.length || commands.length ? await prepareProgramRemoval(plugins, scope, located.anchor, options, commands) : undefined;
   if (program && 'status' in program) return program;
   // Each review operation carries one listed member's action; its management id is that member's entry.
   const owners = new Map<string, string>();
@@ -381,19 +387,45 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   })];
   // A change goes only where its entry permits removal; fulfilment is projected over the claims left (C71).
   const root = scope === 'project' ? located.anchor : home;
+  // A whole removal can release a switch-off only after checking that the plugin is absent.
+  const enabled: NonNullable<PlanItemFacts['switchOff']>[] = [];
+  if (enterprise && scope === 'user') for (const entry of releasing) {
+    const disabled = facts.get(`user\0${entry.managementId}`)?.switchOff;
+    if (!disabled) continue;
+    const uninstall = plugins.filter(({ managementId, plugin }) => managementId === disabled.framework && plugin.cli === disabled.cli &&
+      plugin.contains.includes(disabled.item));
+    if (!uninstall.length) enabled.push(disabled);
+    else if (uninstall.some(({ plugin }) => !plugin.undo?.length || plugin.presenceCheck === 'none')) {
+      return { status: 'refused', code: 'switch-off-removal-unverified',
+        reason: `The recorded removal of \`${disabled.framework}\` cannot verify that the plugin is absent before releasing its skill switch-off.` };
+    }
+  }
+  if (enabled.length && (removals.length !== 1 || selectors.length !== 1 || enabled.length !== 1))
+    return invalid('/removals', 'switch-off-alone', 'Prepare switching a native plugin skill back on by itself.');
+  const nativeOn = enterprise && enabled[0] ? (() => {
+    const { framework, item, cli, name } = enabled[0];
+    const claims = claimsOf(facts, 'user', framework);
+    const plan = claims.length === 1 && sameProject(claims[0]!.plan, located.project) ? claims[0]!.plan : undefined;
+    const plugin = plan && switchable(plan.plugins ?? [], item);
+    return pluginSkillAdmission(enterprise, { direction: 'on', framework, item }, cli,
+      plugin?.cli === cli && name === `${plugin.plugin}:${plugin.skills![item]}` ? plan : undefined, home, located.project);
+  })() : undefined;
   const admission = enterprise ? (() => {
     const recorded = placeClaims(scope, located.project);
     const releasing = new Set(selectors.flatMap(selector => selector.engineIds));
     const denials = admitRemovals(enterprise.state.bound.organization, enterprise.target, recorded.filter(claim => releasing.has(claim.key)));
+    if (nativeOn) return { denials: [...denials, ...nativeOn.denials],
+      review: { ...nativeOn.review, admitted: nativeOn.review.admitted && denials.length === 0, denials: [...denials, ...nativeOn.denials] } };
     const results = obligations(enterprise.state.bound.organization, enterprise.target, [], projected(recorded, releasing, []));
     return { denials, review: organizationReview(enterprise.state.bound, enterprise.target, denials, results) };
   })() : undefined;
-  // A Windows repair's setx values stay: Core can't undo them, and the review says which (contract 10).
+  // A Windows repair installed before exact prior values were recorded still names the values it cannot undo.
   const kept = singleCustody !== undefined && process.platform === 'win32' ? windowsUserEnvironmentKept(Object.values(receipt.members).flatMap(owner =>
     owner.descriptor?.kind === 'block' && (owner.managementId === singleCustody || owner.claims?.some(claim => claim.managementId === singleCustody)) ?
-      [owner.descriptor.blockId] : [])) : [];
+      [owner.descriptor.blockId] : [])).filter(name => !windowsRestore?.recorded.some(recorded => recorded === name)) : [];
   const warnings = kept.length ? [`user-environment-kept: Core can't undo the Windows user environment values this repair set with setx ` +
     `(${kept.join(', ')}); removal leaves them as they are. Clear them yourself if you no longer want them.`] : [];
+  if (windowsRestore?.kept.length) warnings.push(`Keeps the Windows user environment values changed since this repair (${windowsRestore.kept.join(', ')}).`);
   const body: Omit<Review, 'reviewDigest'> = { schema: REVIEW, request: 'removal', scope, target: { project: located.project }, steps,
     conflicts: [], failureRule: FAILURE_RULE, warnings, ...(admission ? { organization: admission.review } : {}) };
   const reviewDigest = digestOf(body, engine.review.reviewDigest + (program ? '\0' + program.engineDigest : ''));
@@ -406,7 +438,7 @@ export async function prepareRemoval(request: unknown, controls: unknown = {}): 
   const handle = register({ engine: engine.prepared, engineDigest: engine.review.reviewDigest, enginePartial: partial, reviewDigest, partial, operations,
     claims: engineOwner, ...(links.length ? { links } : {}),
     privateInputs: bindPrivateInputs(options.privateInputs),
-    ...(enterprise ? { enterprise: { ...enterprise.state, root, project: located.project } } : {}),
+    ...(enterprise ? { enterprise: nativeOn?.state ?? { ...enterprise.state, root, project: located.project } } : {}),
     ...(program ? { before: { engine: program.engine, engineDigest: program.engineDigest, operations: program.operations, programs: program.programs,
       unremovable: program.unremovable } } : {}) });
   return { status: 'ok', entries, review, handle };
@@ -445,15 +477,16 @@ function itemInPlugin(managementId: string, item: string, scope: 'project' | 'us
   return { ...whole, contains: [...new Set(holding.flatMap(plugin => plugin.contains))].sort(), offers, choices };
 }
 /** The `switch-off` resolution for `{ managementId, item }`: `absent` when the install doesn't record the item, else its reviewed switch-off. */
-async function switchOff(framework: string, item: string, scope: 'project' | 'user', anchor: string, controls: PlanControls): Promise<RemovalResult> {
-  const root = scope === 'project' ? anchor : projectRoot(homedir());
+async function switchOff(framework: string, item: string, scope: 'project' | 'user', root: string, controls: PlanControls,
+    enterprise: Enterprise | undefined, project: string | null): Promise<RemovalResult> {
   const claims = claimsOf(planFacts([root]), scope, framework);
   const plan = claims.find(claim => claim.plan.plugins || claim.plan.localPlugin)?.plan ?? claims[0]?.plan;
   const absent: RemovalResult = { status: 'ok', entries: [{ managementId: framework, item, disposition: 'absent', members: [] }] };
   if (!plan) return absent;
   const holding = [...(plan.plugins ?? []).filter(plugin => plugin.contains.includes(item)), ...(plan.localPlugin?.contains?.includes(item) ? [null] : [])];
   if (!holding.length && plan.localPlugin?.contains !== null) return absent;
-  return prepareSwitchOff(framework, item, switchable(plan.plugins ?? [], item), plan, controls);
+  return prepareSwitchOff(framework, item, switchable(plan.plugins ?? [], item), plan, controls, enterprise, project,
+    claims.length === 1 && sameProject(plan, project));
 }
 /** The plugin step that lets this one item be switched off: a plugin of a CLI with a switch-off route (Codex) naming the item's skill (C45, C69). */
 export function switchable(plugins: PluginFacts[], item: string): PluginFacts | undefined {
@@ -598,4 +631,39 @@ function pinnedRestore(engine: Awaited<ReturnType<typeof prepareEngine>> | undef
 interface ProgramRemoval {
   steps: ReviewStep[]; engine: PreparedHandle | undefined; engineDigest: string; operations: Map<string, StepRef>;
   programs: Map<number, ProgramCheck>; unremovable: StepRef[];
+}
+
+async function prepareWindowsTrustRestoration(managementId: string, anchor: string, controls: PlanControls,
+    restore: NonNullable<ReturnType<typeof reviewWindowsTrustRemoval>>): Promise<ProgramRemoval | Refusal> {
+  const selection = 'windows-trust';
+  const inputs: Recipe['inputs'] = {}; const privateInputs: Record<string, string> = {};
+  const operations: Recipe['operations'] = [];
+  const refs = new Map<string, StepRef>(); const steps: ReviewStep[] = [];
+  for (const [step, change] of restore.changes.entries()) {
+    const id = `restore-${step}`;
+    inputs[id] = windowsTrustInput;
+    privateInputs[id] = JSON.stringify({ ...change, receipt: restore.receipt });
+    const sentence = change.after === null ? `Removes the Windows user environment value ${change.name}` :
+      `Restores the prior Windows user environment value and type for ${change.name}`;
+    operations.push(windowsTrustTransition(change, id, { id, purpose: sentence, requires: step ? [`restore-${step - 1}`] : [], checks: [] }));
+    refs.set(operationKey(selection, id), { step, managementId, command: true });
+    steps.push({ step, op: 'process.run', managementId, root: 'user', effect: 'run-program', sentence, cantPromise: null });
+  }
+  const engine = await prepareEngine({ useCase: 'policy', policy: { schema: 'urn:aihq:core:execution-policy:1.0.0', mode: 'vibe', selections: [{
+    id: selection, managementId: 'aih-windows-trust-restore', scope: 'user', configuration: {}, requires: [], recipe: { inline: {
+      schema: 'urn:aihq:core:recipe:1.0.0', id: selection, description: 'Restores recorded Windows trust settings', inputs,
+      materials: [], targets: ['user'], prerequisites: [], operations, checks: [] } } }] }, target: { project: anchor } },
+  { ...engineControls(controls), privateInputs: { [selection]: privateInputs } });
+  const refused = (): Refusal => ({ status: 'refused', code: 'program-unavailable', reason: 'Core could not prepare the checked Windows user environment restoration.' });
+  if (engine.status !== 'ready' || !engine.review || !engine.prepared) return refused();
+  const programs = new Map<number, ProgramCheck>();
+  for (const [step, operation] of operations.entries()) {
+    const pinned = pinnedRestore(engine, step, refs);
+    if (!pinned) return refused();
+    const readback = windowsTrustReadback(privateInputs[operation.id]!);
+    const argv = [pinned.resolved.launchPath, ...readback.args];
+    if (!argumentsRunnable(pinned.resolved, readback.args)) return refused();
+    programs.set(step, { executable: pinned.resolved, argv, expect: readback.expect, cwd: projectRoot(homedir()), env: readback.env, readback: true });
+  }
+  return { steps, operations: refs, engine: engine.prepared, engineDigest: engine.review.reviewDigest, programs, unremovable: [] };
 }

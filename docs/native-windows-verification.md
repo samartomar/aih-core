@@ -48,33 +48,65 @@ Cell protection requires the current user to own every object. Windows derives
 the owner of a newly created file or directory from the creator token, separately
 from its inherited permissions. An elevated token can default to the
 Administrators group even inside a user-owned protected parent. That context
-remains unavailable: the verifier refuses the owner mismatch rather than taking
-ownership or accepting an Administrator-owned credential. Run native verification
-from the standard user context; standard-user facility evidence does not establish
-elevated-context support.
+remains unavailable. The verifier refuses the filesystem ownership mismatch.
+Run native verification from the standard user context. The facility evidence
+covers that context.
 [Windows object ownership](https://learn.microsoft.com/en-us/windows/win32/secauthz/owner-of-a-new-object)
 
-## Dedicated identity preparation
+## Use a signed-in profile
 
-Provisioning is separate from verification. The trusted host creates a dedicated
-login directory and a separate provisioner-owned identity directory, verifies
-their owner and protected permissions, and retains their identities. These paths
-must be designated explicitly; the normal profile, Credential Manager and Keychain
-are never credential sources.
+The `claude-win32-x64-2.1.285-signed-in-profile` candidate uses the pinned,
+unmodified Claude Code executable from the standard Windows user context.
+Create a fresh directory for verification and run `claude auth login` in that
+guest with `CLAUDE_CONFIG_DIR` pointing to it. Choose the Claude subscription
+sign-in in the login flow. Claude retains custody of the sign-in and handles
+updates to its profile. Keep the regular sign-in and verification profile in
+separate directories. [Claude authentication](https://code.claude.com/docs/en/authentication).
 
-The operator signs in to the dedicated test account with `claude auth login` using
-an explicitly scoped `CLAUDE_CONFIG_DIR` supplied by the host. On Windows the
-documented file channel is `.claude/.credentials.json`; the config-directory
-override relocates that file. This step does not authorize a verifier session.
+Set `$profileRoot` to that absolute path and both numeric variables to the
+selected finite totals before starting one check.
+
+```powershell
+aih verify-client claude-code --candidate-smoke --signed-in-profile $profileRoot --model claude-opus-5-5 --max-turns $totalTurns --max-estimated-cost-usd $totalEstimatedUsd --json
+```
+
+Core asks the pinned client for its authentication status in the selected profile.
+If that status exposes usable account and organization metadata, Core matches it
+against exact same-session provider observations. Supply an independently
+confirmed account UUID and organization ID in `signedInProfile.expected` if
+first-party account metadata is unavailable. Use an API control or a JSON
+`--host-bindings` file with `signedInProfile: { profileRoot, expected }` for that
+form. Choose one form per check. Both sessions must report a valid matching
+account UUID and the selected exact model. The receipt omits the profile path,
+raw identifiers and client process output.
+
+A passing signed-in result has `profileVerification: passed`, exit 0 and
+`security.sandbox.level: hygiene-only`. Its native verdict stays `unverified`.
+It proves two fresh account-bound sessions answered the fixed challenge under
+the requested model within the existing limits. The check leaves MCP,
+instruction-loading and host-secret isolation outside its scope and cleans only
+the owned verification processes and temporary files.
+
+## Use a protected verification bundle
+
+The verification host prepares explicit protected locations for the Claude
+sign-in and the captured verification bundle. It verifies their filesystem
+ownership and permissions and records their directory identities.
+
+Start a fresh Claude sign-in on the machine or guest running the check. Run
+`claude auth login` with `CLAUDE_CONFIG_DIR` set to the sign-in directory supplied
+by the verification host. On Windows the documented file channel is
+`.claude/.credentials.json`. The config-directory override relocates that file.
+Authorize the verification attempt separately.
 [Claude authentication](https://code.claude.com/docs/en/authentication)
 
-The host then captures only the designated dedicated login file into `oauth.json`,
+The host captures the OAuth file from that sign-in into `oauth.json`,
 validates its closed OAuth shape, computes its byte length and digest, and generates
-`identity.json` plus the host bindings. The directory contains exactly these two
-protected files. Expected account and organization IDs come from an independently
-trusted account or organization source, not from self-matching bundle metadata.
-The operator supplies the human login and trusted identity facts; the host owns
-manifest generation, hashing, permission checks and schema validation.
+`identity.json` and `verification-bindings.json`. The protected bundle directory
+contains exactly `oauth.json` and `identity.json`. Supply `verification-bindings.json`
+to the CLI using `--host-bindings`. The operator supplies the expected account and
+organization IDs from an independently trusted source. The host generates the
+manifest, hashes the files, and checks permissions and schema validity.
 
 Before each use, the verifier rechecks the provisioned source and stages the
 credential once in its owned cell. `CLAUDE_CONFIG_DIR`, home and state paths select
@@ -85,7 +117,7 @@ provisioned source. No automatic login, refresh, logout or revocation occurs.
 ## Candidate evidence and its limits
 
 One explicit bounded candidate authorization selects the installed artifact,
-exact client/configuration/runtime bytes and dedicated host bindings. The packed
+exact client/configuration/runtime bytes and verification bindings. The packed
 API and CLI must observe initial instructions, MCP discovery and a fixed read-only
 query in two fresh sessions without reapplying configuration. Authentication needs
 same-session successful API telemetry; a protected credential file alone is not
@@ -118,7 +150,8 @@ are unsandboxed. Moving to Linux, macOS or WSL2 does not supply the required
 whole-client coverage. HOME redirection, a Job or an isolated test runner therefore
 provides hygiene evidence only. [Claude sandboxing](https://code.claude.com/docs/en/sandboxing)
 
-Hygiene evidence stays `incomplete/unverified` with CLI exit 1. Full acceptance
+For the protected verification bundle, hygiene evidence stays
+`incomplete/unverified` with CLI exit 1. Full acceptance
 requires an observed admitted boundary covering the client and helpers,
 including synthetic denied-access canaries. Candidate execution never changes
 admission automatically, and no cell is admitted by this development artifact.

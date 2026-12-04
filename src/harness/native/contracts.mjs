@@ -48,7 +48,7 @@ export const nativeStageReasons = Object.freeze([
   'observed', 'before-session-2', 'after-session-2', 'cancelled', 'budget-exhausted', 'limit-exceeded',
   'native-internal', 'not-run-after-failure', 'not-run-after-restriction', 'not-run-after-unavailable',
   'termination-unresolved', 'cleanup-unresolved', 'finite-limits-required', 'turn-limit-exhausted',
-  'estimated-cost-limit-exhausted', 'usage-unavailable', 'wsl-interop-fixed-binary'
+  'estimated-cost-limit-exhausted', 'usage-unavailable', 'wsl-interop-fixed-binary', 'model-mismatch', 'model-unobservable'
 ]);
 
 // Fixed registry IDs. Definitions can only name these; there are no dynamic imports.
@@ -115,7 +115,17 @@ function buildLinuxClaudeCandidate() {
       documentation: ['https://github.com/anthropic-experimental/sandbox-runtime/blob/6f0ce155ccb136bda33a8a72201fe7f54fe47d9b/README.md'] } };
 }
 
-export const nativeVerificationDefinitions = deepFreeze([buildClaudeCandidate(), buildLinuxClaudeCandidate()]);
+const signedInWindowsCandidate = {
+  ...buildClaudeCandidate(), schema: 'urn:aihq:harness:native-verification-definition:1.1.0',
+  id: 'claude-win32-x64-2.1.285-signed-in-profile',
+  authenticationMode: 'signed-in-profile',
+  executableSha256: '121fc8151ed40bd9c144d68aa1cea23427803628ffab65e23da1cceda155697e',
+  sessionArgv: ['-p', '--verbose', '--output-format', 'stream-json', '--tools', '',
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'project',
+    '--permission-mode', 'default', '--no-session-persistence']
+};
+
+export const nativeVerificationDefinitions = deepFreeze([buildClaudeCandidate(), buildLinuxClaudeCandidate(), signedInWindowsCandidate]);
 
 // Older distributions emitted this exact descriptor. Keep document validation compatible without
 // adding the prior artifact's admission to the active registry.
@@ -170,6 +180,10 @@ function validateDefinition(value) {
   if (unsupported) return { valid: false, diagnostics: [unsupported] };
   const diagnostics = [];
   const bad = (reason, path) => diagnostics.push(diagnostic(reason, path));
+  if (Object.hasOwn(value, 'authenticationMode') || Object.hasOwn(value, 'executableSha256')) {
+    const valid = canonicalJson(value) === canonicalJson(signedInWindowsCandidate);
+    return { valid, diagnostics: valid ? [] : [diagnostic('definition-shape', '')] };
+  }
   const keys = ['schema', 'id', 'client', 'state', 'platform', 'clientVersions', 'executableNames', 'runtimeMembers',
     'versionArgv', 'sessionArgv', 'parserId', 'identityAdapterId', 'credentialDestination', 'guardrails',
     'guardrailsSha256', 'lifecycleId', 'isolation', 'evidenceSha256'];

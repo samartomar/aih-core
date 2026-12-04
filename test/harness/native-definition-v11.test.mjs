@@ -48,6 +48,17 @@ test('the registered WSL2 candidate binds the exact current platform and has no 
     agree('nonexact version', { ...definition, clientVersions }, false);
 });
 
+test('client-owned sign-in publishes one exact Windows candidate and refuses modified definitions', () => {
+  const definition = nativeVerificationDefinitions.find(value => value.authenticationMode === 'signed-in-profile');
+  assert.ok(definition);
+  agree('signed-in profile', definition, true);
+  assert.equal(definition.state, 'candidate');
+  assert.equal(definition.isolation.mechanism, 'none');
+  for (const changed of [{ executableSha256: '0'.repeat(64) }, { authenticationMode: undefined },
+    { sessionArgv: definition.sessionArgv.slice(0, -1) }, { platform: { ...definition.platform, osRelease: '10.0.26201' } }])
+    agree('changed signed-in candidate', { ...definition, ...changed }, false);
+});
+
 test('1.1.0 accepts the exact historical admission independently of the active registry', () => {
   assert.deepEqual(nativeVerificationDefinitions.filter(definition => definition.state === 'admitted'), []);
   const published = JSON.parse(readFileSync(schemaUrl('1.1.0'), 'utf8'));

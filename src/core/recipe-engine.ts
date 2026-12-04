@@ -16,6 +16,7 @@ import { bindHookGroup, redactHookBindings } from './internal/hook-bindings.js';
 import { recipeFormatsForPolicy } from './internal/recipe-formats.js';
 import { dependencyOrder, inputAccepts } from './internal/policy-validation.js';
 import { directoryIdentity, directoryMap, directoryRecords, directoryParents, removeCreatedDirectories, type CreatedDirectories } from './internal/created-directories.js';
+import { StagedCleanupPending, type StageReservation } from './internal/owned-file-transaction.js';
 import { canonicalTarget, fileTransaction, pathPins, pinsMatch, portableSegment, projectRoot, userHomeRoot, sha256, validSegment, type PathPin } from './internal/host-files.js';
 import { admitWrittenOwnership, contentTransaction, isContentRoot, ownershipDigest, ownershipInventory, lockTarget, waitLockTarget, ownershipPath, protectState, stateWritten, writeStateFile, readOwnership, validateOwnership, stageOwnership, sealOwnership, ownershipText, OWNERSHIP_RECORD_BYTES, stateFiles, stateRoot, writeHistory, finishStagedWrites, type AdmittedImage, type AdmittedReceipts, type Ownership, type Owner } from './internal/state.js';
 import { captureRecipeReference, captureInlineMaterials, createMaterialCaptureBudget, MaterialCaptureError,
@@ -524,7 +525,7 @@ export async function prepare(request: PolicyRequest, controls: HostControls = {
           (typeof item.observedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.observedSha256))) throw new Error('resolution-invalid');
     }
     project = projectRoot(request.target.project);
-    // A run stopped between publishing a new file and removing its staged name is finished before anything reads the targets.
+    // Recover a stopped file write before anything reads the targets.
     const finished = new Set<string>([project]);
     try { finished.add(userHomeRoot()); } catch { /* refused where the home is needed */ }
     finishStagedWrites([...finished]);
@@ -1562,11 +1563,12 @@ export async function prepare(request: PolicyRequest, controls: HostControls = {
     }
   } catch (error) {
     const reason = error instanceof MaterialCaptureError ? error.reason : error instanceof Error ? error.message : 'preparation-failed';
-    result.status = reason === 'cancelled' ? 'cancelled' : ['custody-record-limit','output-path-alias','new-custody-legacy-request','trust-custody-conflict','trust-custody-pending'].includes(reason) ? 'blocked' : 'invalid';
+    result.status = reason === 'cancelled' ? 'cancelled' : ['custody-record-limit','output-path-alias','new-custody-legacy-request','trust-custody-conflict','trust-custody-pending','staging-cleanup-pending'].includes(reason) ? 'blocked' : 'invalid';
     const unavailable = ['archive-download-failed', 'archive-decompression-failed', 'archive-incomplete',
       'local-file-unavailable', 'local-root-unavailable', 'acquisition-deadline'].includes(reason);
     result.diagnostics = [diagnostic(reason === 'cancelled' ? 'CANCELLED' : reason === 'custody-record-limit' ? 'SOURCE_LIMIT' : result.status === 'blocked' ? 'STATE_CONFLICT' : unavailable ? 'PREREQUISITE_UNAVAILABLE' : 'INPUT_INVALID',
-      /^[a-z-]{1,64}$/.test(reason) ? reason : 'preparation-failed', 'Preparation could not admit the requested work.')];
+      /^[a-z-]{1,64}$/.test(reason) ? reason : 'preparation-failed', reason === 'staging-cleanup-pending' ?
+        'Core could not release a recorded staging file. Close any program holding it and prepare again.' : 'Preparation could not admit the requested work.')];
   }
   return finish();
   function finish(): PreparationResult {
@@ -1758,6 +1760,7 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
     if (mutatingRoots.length) protectState();
     // Acquire roots and the aggregate trust lock in one lexical order.
     for (const root of [...new Set([...mutatingRoots, ...(state.trustParticipant ? [state.trustParticipant.lockRoot] : [])])].sort()) unlocks.push(await waitLockTarget(root, controls.signal));
+    if (mutatingRoots.length) finishStagedWrites(mutatingRoots, true);
     // A bounded sweep of run folders earlier completed runs left behind, under this run's locks.
     if (mutatingRoots.length) try { sweepOrphanRecovery(); } catch { /* kept for a later run */ }
     // The originals the receipts name before this run: those this run releases are deleted at its end, at once.
@@ -2048,10 +2051,10 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
         // A written file is recorded with the identity of the staged file that replaces the destination.
         const attempting = step.item && !step.lifecycle ? pendingMembers(step, state.ownership.get(step.root)!.value) : [];
         let pendingFailed = false;
-        const writeAhead = (identity?: string) => {
+        const writeAhead = (identity?: string, stage?: StageReservation) => {
           const tracked = metadataState.ownership.get(step.root!)!;
           const next: Ownership = { ...tracked.value, members: { ...tracked.value.members } };
-          attemptItem(next, step.item!.id, attempting.map(entry => identity ? { ...entry, identity } : entry));
+          attemptItem(next, step.item!.id, attempting.map(entry => ({ ...entry, ...(identity ? { identity } : {}), ...(stage ? { stage } : {}) })));
           try { persist(step.root!, next); } catch (error) { pendingFailed = true; throw error; }
         };
         if (attempting.length && step.after === null) {
@@ -2064,11 +2067,12 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
             const created: CreatedDirectories = createdDirectories.get(step.root!) ?? Object.create(null);
             created[path] = identity; createdDirectories.set(step.root!, created);
           });
+          const journaled = attempting.length > 0 && step.after !== null;
           tx.commit([{ action: step.after === null ? 'remove' : 'write', path: step.path, mode: step.mode ?? 0o600,
             ...(step.after === null ? {} : { contents: step.after }),
             ...(step.before ? { prior: step.before, priorMode: step.mode } : {}),
             expect: step.before === null ? { absent: true } : { sha256: sha256(step.before!) } }],
-            attempting.length && step.after !== null ? (_path, identity) => writeAhead(identity) : undefined);
+            journaled ? (_path, identity, reservation) => writeAhead(identity, reservation) : undefined, journaled);
           operation.application = 'applied';
           const createdParents = pathPins(join(step.root, ...step.path.split('/'))).slice(0, -1);
           for (const remaining of state.steps.slice(index + 1)) {
@@ -2079,10 +2083,12 @@ export async function apply(prepared: PreparedHandle, authorization: Authorizati
               if (invocation.cwdPins.some(pin => pin.identity === 'absent' && createdParents.some(parent => parent.path === pin.path)))
                 invocation.cwdPins = pathPins(invocation.cwd);
           }
-        } catch {
+        } catch (error) {
           // A failed write-ahead leaves the destination untouched: nothing was attempted.
           if (pendingFailed) { operation.reason = 'custody-write'; throw new Error('state-unwritable'); }
-          operation.application = 'failed'; operation.reason = 'file-effect'; operation.effectsUncertain = true;
+          operation.application = 'failed'; operation.effectsUncertain = true;
+          if (error instanceof StagedCleanupPending) { operation.reason = 'staging-cleanup-pending'; throw error; }
+          operation.reason = 'file-effect';
         }
       }
       if (operation.application === 'applied' || operation.application === 'already-satisfied') {
@@ -2477,15 +2483,19 @@ function pendingMembers(step: PreparedStep, value: Ownership): PendingMember[] {
 }
 /** Reserve receipt capacity for the largest set of members one effect writes ahead. */
 function reservePending(value: Ownership, steps: PreparedStep[]): void {
+  const identity = `${2n ** 64n - 1n}:${2n ** 64n - 1n}`;
+  const suffix = '0000000000.00000000-0000-4000-8000-000000000000';
+  const stage: StageReservation = { kind: 'link', identity, file: `.aih-owned-file.${suffix}.tmp` };
   let largest: { step: PreparedStep; entries: PendingMember[]; bytes: number } | undefined;
   for (const step of steps) {
-    const entries = pendingMembers(step, value), bytes = Buffer.byteLength(JSON.stringify(entries));
+    const pending = pendingMembers(step, value);
+    const entries = step.after === null ? pending : pending.map(entry => ({ ...entry, identity, stage }));
+    const bytes = Buffer.byteLength(JSON.stringify(entries));
     if (entries.length && (!largest || bytes > largest.bytes)) largest = { step, entries, bytes };
   }
   if (!largest) return;
   upsertItem(value, largest.step.item!, { installing: true });
-  // A placeholder of the largest identity a file system reports stands in for the staged file's.
-  attemptItem(value, largest.step.item!.id, largest.entries.map(entry => entry.owner ? { ...entry, identity: `${2n ** 64n - 1n}:${2n ** 64n - 1n}` } : entry));
+  attemptItem(value, largest.step.item!.id, largest.entries);
 }
 /** Steps whose success changes target-keyed custody. */
 function writesCustody(step: PreparedStep): boolean {

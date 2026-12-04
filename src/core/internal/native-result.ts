@@ -1,7 +1,7 @@
 import { distribution } from '../../distribution.mjs';
 import type { Diagnostic } from '../types.js';
 import type { NativeVerificationResult } from '../native-contracts.js';
-import { validateNativeVerificationResult } from '../native-contracts.js';
+import { permittedProfileStage, validateNativeVerificationResult } from '../native-contracts.js';
 import { nativeDiagnostic, ownNativeValue } from './native-input.js';
 import { nativeClients } from './native-clients.js';
 
@@ -59,14 +59,20 @@ export function finishNativeResult(result: NativeVerificationResult, started: nu
   const finiteStop = rows.some(stage => ['turn-limit-exhausted', 'estimated-cost-limit-exhausted', 'usage-unavailable'].includes(stage.reason));
   const verified = result.sessions.length === 2 && rows.length > 0 && rows.every(stage => stage.outcome === 'passed') &&
     result.cleanup.processes === 'confirmed' && result.cleanup.files === 'removed' && result.security.hostSecretIsolation.outcome === 'passed';
+  const profilePassed = result.authenticationMode === 'signed-in-profile' && !cancelled && !failed && result.sessions.length === 2 &&
+    result.stages.every(stage => stage.outcome === 'passed') && result.sessions.every(session => session.stages.every(permittedProfileStage)) &&
+    result.cleanup.processes === 'confirmed' && result.cleanup.files === 'removed';
+  if (profilePassed) result.profileVerification = 'passed';
   result.verdict = failed ? 'failed' : verified ? 'verified' : 'unverified';
-  result.status = cancelled ? 'cancelled' : finiteStop || result.cleanup.processes === 'unresolved' || result.cleanup.files === 'retained' ? 'incomplete' : failed || verified ? 'complete' : 'incomplete';
-  if (result.verdict === 'verified' && !validateNativeVerificationResult(result).valid) {
+  result.status = cancelled ? 'cancelled' : finiteStop || result.cleanup.processes === 'unresolved' || result.cleanup.files === 'retained' ? 'incomplete' : failed || verified || profilePassed ? 'complete' : 'incomplete';
+  if ((result.verdict === 'verified' || profilePassed) && !validateNativeVerificationResult(result).valid) {
+    if (profilePassed) result.profileVerification = 'unverified';
     result.verdict = 'unverified'; result.status = 'incomplete';
   }
   if (Buffer.byteLength(JSON.stringify(result)) > 65536) {
     result.limits.evidenceTruncated = true;
     for (const stage of rows) stage.evidence = { kind: 'none' };
+    if (profilePassed) result.profileVerification = 'unverified';
     result.verdict = failed ? 'failed' : 'unverified';
     if (!cancelled) result.status = 'incomplete';
   }

@@ -158,15 +158,17 @@ export function organizationReview(bound: BoundOrganization, target: DeclaredTar
 }
 
 /** What Apply needs to re-read authority and report actual fulfilment once the run is done. */
-export interface EnterpriseState { bound: BoundOrganization; target: DeclaredTarget; root: string; project: string | null }
+export interface EnterpriseState { bound: BoundOrganization; target: DeclaredTarget; root: string; project: string | null;
+  pluginSkillClaims?: (recorded: ClaimFacts[]) => ClaimFacts[] }
 export function actualFulfilment(state: EnterpriseState): OrganizationRun {
-  const after = placeClaims(state.target.scope, state.project);
+  const recorded = placeClaims(state.target.scope, state.project);
+  const after = state.pluginSkillClaims?.(recorded) ?? recorded;
   return { id: state.bound.organization.id, fulfilment: obligations(state.bound.organization, state.target, [], after).fulfilment };
 }
 
 /** The blocked result's code and reason, naming the first entry or rule that denies (contract 14). */
 export function denialReason(denials: Denial[]): string {
   const first = denials[0]!;
-  const by = first.entry ? `entry \`${first.entry}\`` : `rule \`${first.rule}\``;
-  return `The organization denies this request (${by}): ${first.message}${denials.length > 1 ? ` (${denials.length - 1} more in the review)` : ''}`;
+  const by = first.entry ? ` (entry \`${first.entry}\`)` : first.rule ? ` (rule \`${first.rule}\`)` : '';
+  return `The organization denies this request${by}: ${first.message}${denials.length > 1 ? ` (${denials.length - 1} more in the review)` : ''}`;
 }

@@ -9,6 +9,8 @@ import { nativeReasons } from './native-input.js';
 /** This interface is implemented only by the fixed installed Harness runtime. */
 export interface NativeDefinition {
   id: string; client: string; state: 'candidate' | 'admitted';
+  authenticationMode?: 'signed-in-profile';
+  executableSha256?: string;
   platform: { os: 'win32' | 'linux' | 'darwin'; arch: 'x64' | 'arm64'; execution: 'native' | 'wsl2'; osRelease: string };
   clientVersions: string[]; executableNames: string[]; runtimeMembers: NativeTreeFile['member'][];
   versionArgv: string[]; sessionArgv: string[]; parserId: string; identityAdapterId: string;
@@ -23,7 +25,12 @@ export interface NativeClientPin {
   probeBytes?: number;
 }
 export interface NativeIdentityCapture { credential: Buffer; expected: { accountUuid: string; organizationId: string }; sourceIdentity: unknown }
+export interface NativeProfileCapture { profileRoot: string; expected: { organizationId: string; accountUuid?: string; email?: string }; sourceIdentity: unknown }
 export interface NativeSessionObservations {
+  modelObservation?: 'matched' | 'mismatch' | 'unobservable';
+  /** Only a closed, matched same-session provider observation supplies this private identity. */
+  accountUuid?: string;
+  profileChallengeMatched?: boolean;
   /** Reliable final client estimates only; absent after crashes or ambiguous results. */
   usage?: { turns: number; estimatedCostUsd: number } | null;
   sessionId: string | null; resumed: boolean;
@@ -65,18 +72,19 @@ export interface NativeRuntime {
   /** Fixed installed adapter may derive verifier-owned guardrails from verified material. */
   nativeGuardrails?(definition: NativeDefinition, material: NativeMaterial, baseline: NativeGuardrails): NativeGuardrails;
   nativeCapabilities(definition: NativeDefinition, input?: { deadline: number; signal?: AbortSignal }):
-    { lifecycle: boolean; peerIdentity: boolean; credentialChannel: boolean; reason?: string } |
-    Promise<{ lifecycle: boolean; peerIdentity: boolean; credentialChannel: boolean; reason?: string }>;
+    NativeCapabilities | Promise<NativeCapabilities>;
   nativeServerEvidenceAvailable(material: NativeMaterial): boolean;
   nativeManagedRestriction?(definition: NativeDefinition): boolean;
   resolveNativeClient(definition: NativeDefinition, input: { deadline: number; signal?: AbortSignal; acquireCell?: () => Promise<NativeCell> }): Promise<NativeClientPin | NativeHelperFailure>;
   revalidateNativeClient(pin: NativeClientPin, input: { check: () => void }): boolean | Promise<boolean>;
   captureNativeIdentity(binding: NonNullable<NativeVerificationControls['testIdentity']>, definition: NativeDefinition, input: { deadline: number; signal?: AbortSignal }): Promise<NativeIdentityCapture | NativeHelperFailure>;
-  revalidateNativeIdentity(identity: NativeIdentityCapture, input: { check: () => void }): boolean | Promise<boolean>;
+  captureSignedInProfile?(binding: NonNullable<NativeVerificationControls['signedInProfile']>, definition: NativeDefinition,
+    input: { pin: NativeClientPin; cell: NativeCell; environment: Record<string, string>; deadline: number; signal?: AbortSignal }): Promise<NativeProfileCapture | NativeHelperFailure>;
+  revalidateNativeIdentity(identity: NativeIdentityCapture | NativeProfileCapture, input: { check: () => void }): boolean | Promise<boolean>;
   protectNativeCell(cell: NativeCell, input: { deadline: number; signal?: AbortSignal }): Promise<boolean>;
-  startNativeSession(input: { definition: NativeDefinition; pin: NativeClientPin; identity: NativeIdentityCapture; cell: NativeCell; material: NativeMaterial;
+  startNativeSession(input: { definition: NativeDefinition; pin: NativeClientPin; identity: NativeIdentityCapture | NativeProfileCapture; cell: NativeCell; material: NativeMaterial;
     guardrails?: NativeTreeFile[];
-    index: 1 | 2; challenge: string; deadline: number; limits: { maxTurns: number; maxEstimatedCostUsd: number }; signal?: AbortSignal; environment: Record<string, string>; prompt: string }): Promise<NativeSessionHandle | (NativeHelperFailure & { partial?: NativeSessionHandle })>;
+    index: 1 | 2; challenge: string; deadline: number; limits: { maxTurns: number; maxEstimatedCostUsd: number }; model?: string; signal?: AbortSignal; environment: Record<string, string>; prompt: string }): Promise<NativeSessionHandle | (NativeHelperFailure & { partial?: NativeSessionHandle })>;
   /** Fixed client-owned state for a definition; see {@link NativeStateEntry}. */
   nativeStatePaths(definition: NativeDefinition): NativeStatePaths;
   /** Separate precedence check for an inspected state file: true only when its content cannot change loading or permissions. */
@@ -87,6 +95,7 @@ export interface NativeRuntime {
   /** Optional observation through the same installed runtime seam as session diagnostics. */
   publishNativePersistence?(input: { cell: NativeCell; stage: 'before-session-2' | 'after-session-2'; diagnostics: NativePersistenceDiagnostics }): void;
 }
+interface NativeCapabilities { lifecycle: boolean; peerIdentity: boolean; credentialChannel: boolean; signedInProfile?: boolean; reason?: string }
 /**
  * One client-owned state path under a cell root. A tree entry may change between sessions, except any path that
  * equals or lies beneath one of its fixed relative loading exclusions (at most one single-segment `*` each).
@@ -98,6 +107,7 @@ export interface NativeStateEntry { path: string; exclusions: readonly string[];
 export interface NativeStatePaths { home: readonly NativeStateEntry[]; project: readonly NativeStateEntry[] }
 
 export const nativeSessionRows = ['session-freshness', 'loading-mode', 'tool-restrictions', 'provider-authentication', 'tool-discovery', 'instruction-loading', 'read-only-query', 'isolation', 'cleanup'] as const;
+const profileSessionRows = nativeSessionRows.map(id => id === 'read-only-query' ? 'profile-challenge' : id);
 export type NativeSessionProofRow = Exclude<typeof nativeSessionRows[number], 'cleanup'>;
 export function evaluateNativeSession(result: NativeVerificationResult, session: NativeVerificationResult['sessions'][number], observations: NativeSessionObservations,
   material: NativeMaterial, previousSessionId: string | null, stoppedReason?: string): void {
@@ -116,11 +126,24 @@ export function evaluateNativeSession(result: NativeVerificationResult, session:
   // completed proof when interruption leaves another row unfinished, including known contradictions.
   // A finalized managed refusal may omit all loading/provider evidence. Only an explicit
   // partial completion list can retain those proofs; the observed session identity is independent.
-  const completed = new Set<string>(observations.completed ?? (managed ? observations.sessionId ? ['session-freshness'] : [] : nativeSessionRows.slice(0, -1)));
+  const signedIn = result.authenticationMode === 'signed-in-profile';
+  const proofRows = (signedIn ? profileSessionRows : nativeSessionRows).slice(0, -1);
+  const completed = new Set<string>(observations.completed ?? (managed ? observations.sessionId ? ['session-freshness'] : [] : proofRows));
   // A positive cap observation completes an unavailable authentication row, never a pass.
   if (observations.authentication === 'limited') completed.add('provider-authentication');
-  for (const id of nativeSessionRows.slice(0, -1)) {
+  for (const id of proofRows) {
+    if (signedIn && ['loading-mode', 'tool-discovery', 'instruction-loading'].includes(id)) {
+      session.stages.push({ id, session: session.index, outcome: 'unavailable', reason: 'not-in-profile-scope', evidence: { kind: 'none' } });
+      continue;
+    }
+    if (signedIn && id === 'isolation' && observations.isolation !== 'violated') {
+      row(id, 'unavailable', 'isolation-unobserved', { kind: 'match', matched: false });
+      continue;
+    }
     if (managed && id === 'tool-restrictions') { row(id, 'restricted', 'managed-restriction'); continue; }
+    if (!managed && id === 'provider-authentication' && result.client.requestedModel && observations.modelObservation === 'mismatch') {
+      row(id, 'failed', 'model-mismatch'); continue;
+    }
     if (managed && !completed.has(id)) {
       session.stages.push({ id, session: session.index, outcome: 'unavailable', reason: 'not-run-after-restriction', evidence: { kind: 'none' } });
       continue;
@@ -148,6 +171,10 @@ export function evaluateNativeSession(result: NativeVerificationResult, session:
         else row(id, 'passed', 'observed', { kind: 'match', matched: true });
         break;
       case 'provider-authentication':
+        if (observations.authentication === 'matched' && result.client.requestedModel) {
+          if (observations.modelObservation !== 'matched' || !session.process.clientSessionId) { row(id, 'unavailable', 'model-unobservable'); break; }
+          session.observedModel = result.client.requestedModel;
+        }
         row(id, observations.authentication === 'matched' ? 'passed' : 'unavailable', observations.authentication === 'matched' ? 'observed' :
           observations.authentication === 'limited' ? 'limit-exceeded' : observations.authentication === 'conflict' ? 'identity-conflict' : observations.authentication === 'wrong-session' ? 'identity-session-mismatch' : 'authentication-unavailable',
           { kind: 'match', matched: observations.authentication === 'matched' });
@@ -183,6 +210,11 @@ export function evaluateNativeSession(result: NativeVerificationResult, session:
         else if (observations.query.rejectedCalls) row(id, 'unavailable', 'restriction-unobservable');
         else if (!observations.query.correlated || observations.query.resultSha256 === null || observations.query.answerSha256 === null) row(id, 'unavailable', 'server-evidence-unavailable');
         else row(id, 'passed', 'observed', { kind: 'digest', sha256: observations.query.answerSha256! });
+        break;
+      case 'profile-challenge':
+        if (observations.profileChallengeMatched === true) row(id, 'passed', 'observed', { kind: 'match', matched: true });
+        else if (observations.profileChallengeMatched === false) row(id, 'failed', 'profile-challenge-mismatch', { kind: 'match', matched: false });
+        else row(id, 'unavailable', 'profile-challenge-unobservable');
         break;
       case 'isolation':
         row(id, observations.isolation === 'observed' ? 'passed' : observations.isolation === 'violated' ? 'failed' : 'unavailable',

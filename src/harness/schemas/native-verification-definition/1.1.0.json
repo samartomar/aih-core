@@ -43,14 +43,7 @@
       "type": "array",
       "minItems": 1,
       "maxItems": 32,
-      "items": { "type": "string", "maxLength": 1024, "pattern": "^(?![\\s\\S]*\\{\\{)[^$\\u0000]{0,1024}$" },
-      "not": {
-        "type": "array",
-        "contains": {
-          "type": "string",
-          "pattern": "^(--bare|--resume|-r|--continue|-c|--session-id|--fork-session|--mcp-config|--strict-mcp-config|--settings|--setting-sources|--system-prompt|--system-prompt-file|--append-system-prompt|--append-system-prompt-file|--add-dir|--plugin-dir|--agents|--permission-prompt-tool|--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--debug-file)(?:=|$)"
-        }
-      }
+      "items": { "type": "string", "maxLength": 1024, "pattern": "^(?![\\s\\S]*\\{\\{)[^$\\u0000]{0,1024}$" }
     },
     "parserId": { "enum": ["claude-stream-json.v1"] },
     "identityAdapterId": { "const": "claude-oauth-otel.v1" },
@@ -110,9 +103,16 @@
         }
       ]
     },
+    "authenticationMode": { "const": "signed-in-profile" },
+    "executableSha256": { "$ref": "#/$defs/sha256" },
     "evidenceSha256": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/sha256" }] }
   },
   "allOf": [
+    {
+      "if": { "properties": { "authenticationMode": { "const": "signed-in-profile" } }, "required": ["authenticationMode"] },
+      "then": { "const": {"schema":"urn:aihq:harness:native-verification-definition:1.1.0","id":"claude-win32-x64-2.1.285-signed-in-profile","client":"claude","state":"candidate","platform":{"os":"win32","arch":"x64","execution":"native","osRelease":"10.0.26200"},"clientVersions":["2.1.285"],"executableNames":["claude.exe"],"runtimeMembers":[{"path":"package/harness/native/fixture/server.mjs","sha256":"fe13252026ce1f2051b3670f3bf7ee021d1bfcce91ff799e26d7ba742b6b2b59","byteLength":6952}],"versionArgv":["--version"],"sessionArgv":["-p","--verbose","--output-format","stream-json","--tools","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--setting-sources","project","--permission-mode","default","--no-session-persistence"],"parserId":"claude-stream-json.v1","identityAdapterId":"claude-oauth-otel.v1","credentialDestination":{"root":"home","path":".claude/.credentials.json"},"guardrails":[{"root":"home","path":".claude/settings.json","member":{"path":"package/harness/native/fixture/claude-settings.json","sha256":"99b9edf183055d58b80b0ff4215a4bcc481e5fc27bf652f90cd3147d38ef39b4","byteLength":523}}],"guardrailsSha256":"9feae5a2be034510e024166d57d202823a1f60c89c208ad717341a941aee5590","lifecycleId":"windows-job.v1","isolation":{"mechanism":"none","observerId":null,"documentation":[]},"evidenceSha256":null,"authenticationMode":"signed-in-profile","executableSha256":"121fc8151ed40bd9c144d68aa1cea23427803628ffab65e23da1cceda155697e"} },
+      "else": { "properties": { "executableSha256": false, "sessionArgv": {"not":{"type":"array","contains":{"type":"string","pattern":"^(--bare|--resume|-r|--continue|-c|--session-id|--fork-session|--mcp-config|--strict-mcp-config|--settings|--setting-sources|--system-prompt|--system-prompt-file|--append-system-prompt|--append-system-prompt-file|--add-dir|--plugin-dir|--agents|--permission-prompt-tool|--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--debug-file)(?:=|$)"}}} } }
+    },
     {
       "$comment": "Recognizes an exact historical admission document. Execution selects from the separate active registry.",
       "if": { "properties": { "state": { "const": "admitted" } }, "required": ["state"] },
@@ -197,7 +197,8 @@
       },
       "else": {
         "type": "object",
-        "properties": { "sessionArgv": { "type": "array", "items": { "type": "string", "minLength": 1 } } }
+        "if": { "not": { "properties": { "authenticationMode": { "const": "signed-in-profile" } }, "required": ["authenticationMode"] } },
+        "then": { "properties": { "sessionArgv": { "type": "array", "items": { "type": "string", "minLength": 1 } } } }
       }
     },
     {

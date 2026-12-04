@@ -1,14 +1,19 @@
 // Adapted from ai-harness f5d5f84b9006b628778983dab56dd92dc8888156 (Apache-2.0).
 import { createHash, randomUUID } from "node:crypto";
 import {
-  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   linkSync,
   mkdirSync,
+  openSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
+  rmdirSync,
   type Stats,
   unlinkSync,
   writeFileSync,
@@ -37,6 +42,102 @@ export function fileIdentity(path: string): string | undefined {
 /** The name a write stages its file under, in the destination's own folder. */
 const stagedName = (): string => `.aih-owned-file.${process.pid}.${randomUUID()}.tmp`;
 const STAGED_NAME = /^\.aih-owned-file\.[0-9]+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const STAGE_FOLDER = /^\.aih-owned-stage\.[0-9]+\.[0-9a-f-]{36}$/;
+const DELETE_ON_CLOSE = (constants as Record<string, number | undefined>).UV_FS_O_TEMPORARY ?? 0;
+
+export type StageReservation =
+  | { name: string; identity: string; file: string }
+  | { kind: "link"; identity: string; file: string };
+
+export function validStageReservation(value: unknown): value is StageReservation {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 3) return false;
+  const reservation = value as StageReservation;
+  if (typeof reservation.identity !== 'string' || !/^\d{1,40}:[1-9]\d{0,39}$/.test(reservation.identity) ||
+      typeof reservation.file !== 'string' || !STAGED_NAME.test(reservation.file)) return false;
+  return 'kind' in reservation ? reservation.kind === 'link' : typeof reservation.name === 'string' && STAGE_FOLDER.test(reservation.name);
+}
+
+export class StagedCleanupPending extends Error {
+  constructor(cause: unknown) { super('staging-cleanup-pending', { cause }); }
+}
+
+function retryStageCleanup<T>(cleanup: () => T): T | undefined {
+  try { return retryTransient(cleanup); }
+  catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new StagedCleanupPending(cause);
+  }
+}
+
+/** Remove only a proven staging name. A dedicated staging directory can also be removed once empty. */
+export function releaseRecordedStage(folder: string, final: string, stage: StageReservation, identity?: string): void {
+  if (!validStageReservation(stage) || !nativeRealpath || final.toLowerCase() === stage.file.toLowerCase()) return;
+  retryStageCleanup(() => {
+    if (nativeRealpath(folder) !== folder) return;
+    const directory = 'name' in stage ? join(folder, stage.name) : folder;
+    const stillOwned = () => {
+      const stats = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+      return stats?.isDirectory() && `${stats.dev}:${stats.ino}` === stage.identity && nativeRealpath(directory) === directory;
+    };
+    if (!stillOwned()) return;
+    const temporary = join(directory, stage.file);
+    const stats = lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+    if (stats) {
+      if (!stats.isFile() || stats.ino === 0n || `${stats.dev}:${stats.ino}` !== identity) return;
+      if (stats.nlink !== 1n && (stats.nlink !== 2n || fileIdentity(join(folder, final)) !== identity)) return;
+      if (!stillOwned() || fileIdentity(temporary) !== identity) return;
+      unlinkSync(temporary);
+    }
+    if ('name' in stage && stillOwned()) {
+      try { rmdirSync(directory); }
+      catch (error) { if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
+    }
+  });
+}
+
+/** Unsupported filesystem primitives, or permission to open the extra delete-on-close lease was refused. */
+function unavailableLease(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code !== undefined && ['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EACCES', 'EPERM'].includes(code);
+}
+
+/**
+ * Windows removes the original link on close, including process exit. Record the exact inode before making a second
+ * link, which survives close. Creating the inode in the destination folder gives it the destination's inherited ACL.
+ */
+function writeLeasedStage({ directory, final, pinned, contents, mode, assertDestination, staged, publish }: {
+  directory: string; final: string; pinned: string; contents: Buffer; mode: number;
+  assertDestination: () => void;
+  staged: (identity: string, stage: StageReservation) => void;
+  publish: (temporary: string, identity: string) => void;
+}): boolean {
+  const lease = join(directory, stagedName());
+  const stage: StageReservation = { kind: 'link', identity: pinned, file: stagedName() };
+  const temporary = join(directory, stage.file);
+  let file: number;
+  // Windows refuses delete-on-close for a file created with the read-only attribute. Set the reviewed mode before publication.
+  try { file = openSync(lease, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | DELETE_ON_CLOSE, mode | 0o200); }
+  catch (error) { if (unavailableLease(error)) return false; throw error; }
+  let recorded: string | undefined;
+  try {
+    try {
+      const stats = fstatSync(file, { bigint: true });
+      const identity = `${stats.dev}:${stats.ino}`;
+      staged(identity, stage);
+      recorded = identity;
+      assertDestination();
+      if (fileIdentity(lease) !== identity) throw new Error('staging file changed before handoff');
+      try { retryTransient(() => linkSync(lease, temporary)); }
+      catch (error) { if (unavailableLease(error)) return false; throw error; }
+      writeFileSync(file, contents);
+      fchmodSync(file, mode);
+    } finally { closeSync(file); }
+    publish(temporary, recorded);
+  } finally {
+    releaseRecordedStage(directory, final, stage, recorded);
+  }
+  return true;
+}
 
 /**
  * Finish a new file's publication that stopped halfway. An exclusive write links its staged file to the final name and
@@ -48,18 +149,20 @@ const STAGED_NAME = /^\.aih-owned-file\.[0-9]+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
  */
 export function releaseStagedName(folder: string, name: string, identity: string): boolean {
   if (STAGED_NAME.test(name) || typeof nativeRealpath !== "function") return false;
-  const folderIdentity = (): string | undefined => {
-    const stats = lstatSync(folder, { bigint: true });
-    return stats.isDirectory() && !stats.isSymbolicLink() && nativeRealpath(folder) === folder ? `${stats.dev}:${stats.ino}` : undefined;
-  };
-  const pinned = folderIdentity();
-  if (pinned === undefined) return false;
-  const stats = lstatSync(join(folder, name), { bigint: true });
-  if (!stats.isFile() || stats.ino === 0n || stats.nlink !== 2n || `${stats.dev}:${stats.ino}` !== identity) return false;
-  const staged = readdirSync(folder).filter(entry => STAGED_NAME.test(entry) && fileIdentity(join(folder, entry)) === identity);
-  if (staged.length !== 1 || folderIdentity() !== pinned) return false;
-  unlinkSync(join(folder, staged[0] as string));
-  return true;
+  return retryStageCleanup(() => {
+    const folderIdentity = (): string | undefined => {
+      const stats = lstatSync(folder, { bigint: true });
+      return stats.isDirectory() && !stats.isSymbolicLink() && nativeRealpath(folder) === folder ? `${stats.dev}:${stats.ino}` : undefined;
+    };
+    const pinned = folderIdentity();
+    if (pinned === undefined) return false;
+    const stats = lstatSync(join(folder, name), { bigint: true });
+    if (!stats.isFile() || stats.ino === 0n || stats.nlink !== 2n || `${stats.dev}:${stats.ino}` !== identity) return false;
+    const staged = readdirSync(folder).filter(entry => STAGED_NAME.test(entry) && fileIdentity(join(folder, entry)) === identity);
+    if (staged.length !== 1 || folderIdentity() !== pinned) return false;
+    unlinkSync(join(folder, staged[0] as string));
+    return true;
+  }) ?? false;
 }
 
 export type OwnedFileAction = "assert" | "write" | "remove";
@@ -487,12 +590,10 @@ export class OwnedFileTransaction {
     return current;
   }
 
-  /**
-   * `staged` receives the identity (device and inode) of the staged file just before it replaces the destination,
-   * which keeps that identity; a throw leaves the destination untouched.
-   */
-  writeAtomic(path: string, contents: Buffer, mode: number, exclusive = false, staged?: (identity: string) => void): void {
-    if (!validPath(path) || !Buffer.isBuffer(contents) || !validMode(mode)) {
+  /** `staged` receives the empty file's identity before any payload is written. A throw leaves the destination untouched. */
+  writeAtomic(path: string, contents: Buffer, mode: number, exclusive = false, staged?: (identity: string, stage?: StageReservation) => void,
+    journaled = false): void {
+    if (!validPath(path) || !Buffer.isBuffer(contents) || !validMode(mode) || (journaled && !staged)) {
       throw new Error(`invalid ${this.policy.label} write`);
     }
     this.assertAction(path, "write");
@@ -504,38 +605,57 @@ export class OwnedFileTransaction {
     const directory = this.prepareDirectory(path);
     // The final name is placed in the canonical folder just checked, never re-resolved from the root by path.
     const pinned = this.directoryIdentity(directory, path);
-    const target = join(directory, path.split("/").at(-1) as string);
+    const final = path.split("/").at(-1)!;
+    const target = join(directory, final);
     if (lstatOrAbsent(target, this.policy.label)?.isSymbolicLink() === true) {
       throw new Error(
         `refusing to write through a symlinked ${this.policy.label} destination: ${safeText(path)}`,
       );
     }
-    const temporary = join(directory, stagedName());
-    try {
-      writeFileSync(temporary, snapshot, { flag: "wx", mode });
-      chmodSync(temporary, mode);
-      if (staged) staged(fileIdentity(temporary)!);
-      // The folder must still be the one checked: same identity, same canonical place, inside the root.
-      if (this.directoryIdentity(directory, path) !== pinned) {
+    const assertDestination = () => {
+      if (this.directoryIdentity(directory, path) !== pinned)
         throw new Error(`${this.policy.label} destination parent changed before commit: ${safeText(path)}`);
-      }
-      // A newly reviewed file must not replace a file created by another process
-      // after assertExpected. Linking the same-volume staging file is exclusive.
+    };
+    const publish = (temporary: string, identity: string | undefined) => {
+      assertDestination();
+      if (fileIdentity(temporary) !== identity) throw new Error(`${this.policy.label} staging file changed before commit: ${safeText(path)}`);
+      // A newly reviewed file must not replace a file created by another process after assertExpected.
       if (exclusive) retryTransient(() => linkSync(temporary, target));
       else retryTransient(() => renameSync(temporary, target));
+    };
+    if (journaled && staged && process.platform === 'win32' && DELETE_ON_CLOSE !== 0 &&
+        writeLeasedStage({ directory, final, pinned, contents: snapshot, mode, assertDestination, staged, publish })) return;
+
+    const name = stagedName();
+    const stage: StageReservation | undefined = journaled ? { kind: 'link', identity: pinned, file: name } : undefined;
+    const temporary = join(directory, name);
+    let identity: string | undefined;
+    let recordedIdentity: string | undefined;
+    try {
+      const file = openSync(temporary, "wx", mode);
+      try {
+        const stats = fstatSync(file, { bigint: true });
+        identity = `${stats.dev}:${stats.ino}`;
+        if (staged) staged(identity, stage);
+        if (stage) recordedIdentity = identity;
+        writeFileSync(file, snapshot);
+        fchmodSync(file, mode);
+      } finally { closeSync(file); }
+      publish(temporary, identity);
     } finally {
-      rmSync(temporary, { force: true });
+      if (stage) releaseRecordedStage(directory, final, stage, recordedIdentity);
+      else if (identity !== undefined && identity === fileIdentity(temporary)) rmSync(temporary, { force: true });
     }
   }
 
   /** A checked folder's identity (device, inode and canonical place); throws when it is no longer a contained real folder. */
   private directoryIdentity(directory: string, path: string): string {
-    const stats = lstatOrAbsent(directory, this.policy.label);
+    const stats = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
     if (stats === undefined || stats.isSymbolicLink() || !stats.isDirectory() || typeof nativeRealpath !== "function" ||
         nativeRealpath(directory) !== directory || !containedPath(this.root, directory)) {
       throw new Error(`${this.policy.label} destination parent changed before commit: ${safeText(path)}`);
     }
-    return `${stats.dev}:${stats.ino}:${directory}`;
+    return `${stats.dev}:${stats.ino}`;
   }
 
   remove(path: string): void {
@@ -574,7 +694,8 @@ export class OwnedFileTransaction {
   }
 
   /** `staged` is called for each written step, before its destination changes (see `writeAtomic`). */
-  commit(input: readonly OwnedFileStep[], staged?: (path: string, identity: string) => void): void {
+  commit(input: readonly OwnedFileStep[], staged?: (path: string, identity: string, stage?: StageReservation) => void,
+    journaled = false): void {
     const steps = snapshotSteps(input, this.policy);
     for (const step of steps) this.assertSafeParents(step.path);
     const applied: OwnedFileStep[] = [];
@@ -584,7 +705,7 @@ export class OwnedFileTransaction {
         if (step.action === "assert") continue;
         if (step.action === "remove") this.remove(step.path);
         else this.writeAtomic(step.path, step.contents as Buffer, step.mode, 'absent' in step.expect,
-          staged && (identity => staged(step.path, identity)));
+          staged && ((identity, stage) => staged(step.path, identity, stage)), journaled);
         applied.push(step);
       }
     } catch (error) {

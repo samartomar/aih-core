@@ -27,7 +27,8 @@ const REQUEST = 'urn:aihq:core:native-verification-request:0.1.0';
 const RESULT = 'urn:aihq:core:native-verification-result:0.1.0';
 const host = { os: process.platform, arch: process.arch,
   execution: process.platform === 'linux' && /microsoft/i.test(release()) ? 'wsl2' : 'native', osRelease: release() };
-const hostDefinition = nativeClientDefinitions.find(definition => ['os', 'arch', 'execution', 'osRelease'].every(key => definition.platform[key] === host[key]));
+const hostDefinition = nativeClientDefinitions.find(definition => !definition.authenticationMode &&
+  ['os', 'arch', 'execution', 'osRelease'].every(key => definition.platform[key] === host[key]));
 const claudeRefusal = !hostDefinition ? 'platform-unsupported' : hostDefinition.state === 'candidate' ? 'cell-not-admitted' : null;
 const refused = (result, code) => {
   assert.equal(result.schema, RESULT); assert.equal(result.status, 'refused'); assert.equal(result.code, code);
@@ -48,10 +49,12 @@ await check('each native format ships one 0.1.0 schema whose fixtures read ok an
   assert.equal(validateNativeTestIdentity(schemas['urn:aihq:core:native-test-identity:0.1.0'].fixtures.valid).valid, true);
 });
 
-await check('the packaged definitions are two Claude Code 2.1.285 candidates without admission evidence', () => {
-  assert.deepEqual(nativeClientDefinitions.map(definition => [definition.id, definition.client, definition.state, definition.clientVersions, definition.evidenceSha256]), [
-    ['claude-win32-x64-2.1.285', 'claude-code', 'candidate', ['2.1.285'], null],
-    ['claude-linux-x64-wsl2-srt-2.1.285-wsl-3.0.5.0', 'claude-code', 'candidate', ['2.1.285'], null]]);
+await check('the packaged definitions are three Claude Code 2.1.285 candidates without admission evidence', () => {
+  assert.deepEqual(nativeClientDefinitions.map(definition => [definition.id, definition.client, definition.state,
+    definition.clientVersions, definition.evidenceSha256, definition.authenticationMode]), [
+    ['claude-win32-x64-2.1.285', 'claude-code', 'candidate', ['2.1.285'], null, undefined],
+    ['claude-linux-x64-wsl2-srt-2.1.285-wsl-3.0.5.0', 'claude-code', 'candidate', ['2.1.285'], null, undefined],
+    ['claude-win32-x64-2.1.285-signed-in-profile', 'claude-code', 'candidate', ['2.1.285'], null, 'signed-in-profile']]);
   for (const definition of nativeClientDefinitions) {
     assert.deepEqual(validateFormat(JSON.parse(JSON.stringify(definition))), { status: 'ok', schema: definition.schema });
     assert.equal(validateNativeVerificationDefinition(definition).valid, true);
@@ -96,11 +99,17 @@ await check('aih verify-client takes a registry id or alias and exits 2 for refu
   const unknown = aih(['verify-client', 'no-such-tool', '--json']);
   assert.equal(unknown.code, 2); refused(unknown.result, 'tool-unknown');
   if (claudeRefusal) for (const name of ['claude', 'claude-code']) {
-    const output = aih(['verify-client', name, '--json']);
+    const output = aih(['verify-client', name, '--model', 'claude-opus-5-5', '--json']);
     assert.equal(output.code, 2, output.stderr); refused(output.result, claudeRefusal); assert.equal(output.result.client.id, 'claude-code');
+    assert.equal(output.result.client.requestedModel, 'claude-opus-5-5');
   }
   const invalid = aih(['verify-client', 'claude-code', '--max-turns=1', '--json']);
   assert.equal(invalid.code, 2); assert.equal(invalid.result.status, 'invalid');
+  const profile = aih(['verify-client', 'claude-code', '--signed-in-profile', 'C:\\fixture-profile',
+    '--model', 'claude-opus-5-5', '--max-turns', '4', '--max-estimated-cost-usd', '1', '--json']);
+  assert.equal(profile.code, 2);
+  assert.equal(profile.result.status, 'invalid');
+  assert.equal(profile.result.diagnostics[0].reason, 'binding-invalid');
   assert.equal(existsSync(join(home, '.aih')), false);
 });
 

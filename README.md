@@ -349,6 +349,9 @@ Any `preExisting` value a replaced configuration entry had is restored as before
 from ordinary inspection. Inspection retains its presence/version and optional
 TLS checks without launching configured MCP commands, servers or client sessions.
 Native verification uses explicit input, a disposable cell and bounded evidence.
+Start a fresh Claude sign-in on the machine or guest running the check. Run
+`claude auth login` with `CLAUDE_CONFIG_DIR` set to the verification profile directory.
+Choose the Claude subscription sign-in in the login flow.
 
 ```js
 import { verifyClient } from '@aihq/core';
@@ -357,13 +360,34 @@ const result = await verifyClient({
   client: 'claude-code',
   maxTurns: selectedTotalTurns,
   maxEstimatedCostUsd: selectedTotalEstimatedUsd
-});
+}, { ...verificationBindings, admission: 'candidate-smoke' });
 ```
 
 ```sh
 aih verify-client claude-code --json
-aih verify-client claude-code --candidate-smoke --host-bindings dedicated-test.json --json
+aih verify-client claude-code --candidate-smoke --host-bindings verification-bindings.json --max-turns "$total_turns" --max-estimated-cost-usd "$total_estimated_usd" --json
 ```
+
+On the supported Windows guest, pass the absolute verification profile path to
+`--signed-in-profile` for a limited signed-in check. Use `--candidate-smoke`, an
+exact `--model` and both finite limits. Claude handles the sign-in in that profile.
+Core checks same-session account, organization, exact model and a fixed response
+in two distinct fresh sessions. On success, the result records `signed-in-profile`
+in `authenticationMode`, `passed` in `profileVerification` and `hygiene-only` in
+`security.sandbox.level`.
+It keeps `verdict: unverified`, since this check provides no isolation,
+instruction-loading or MCP proof. Cleanup applies to verification processes and
+temporary files. [Windows setup and evidence details](docs/native-windows-verification.md#use-a-signed-in-profile).
+
+Set `total_turns` and `total_estimated_usd` to your selected whole-attempt totals
+before running the smoke command.
+
+Use `--model claude-opus-5-5` to request that exact Claude model, or set `model`
+in the verification request or API controls. Supply the model in one place.
+When you select a model, both sessions must produce matching, session-bound
+provider evidence. A mismatch or unavailable model evidence stops verification.
+The result records `client.requestedModel` and each confirmed
+`sessions[].observedModel`. Omit the option to use Claude's existing selection behavior.
 
 A request names its tool by tool registry id; the CLI also takes an alias, so
 `aih verify-client claude` checks `claude-code`. The result is
@@ -379,7 +403,7 @@ The rest of the result keeps the retained fields: stages, sessions, proof scope,
 admission, security, cleanup and limits. Each format has one 0.1.0 schema in
 `/contracts` `schemas`: `native-verification-request`, `-result`, `-bundle` (a
 supplied configuration names its tool by registry id), `-definition` and
-`native-test-identity` (a dedicated test identity names `claude-code`). The
+`native-test-identity` (the manifest for the Claude sign-in). The
 active definitions are published as `nativeClientDefinitions` from
 `@aihq/core/harness`. The definition schema also validates the exact historical
 admitted descriptor for readers of earlier evidence. The `aih-linux-facility`
@@ -408,8 +432,10 @@ That evidence remains associated with the earlier artifact. See
 The default whole-check budget is 180000 ms; `--budget-ms` accepts integers
 1000–600000. Cancellation uses `controls.signal` or CLI SIGINT. Cleanup has one
 additional 10000 ms allowance, with unresolved resources reported explicitly.
-JSON output contains one result and no raw process output. Exit codes are 0 for
-`ok` `complete` `verified`, 2 for `refused` or `invalid`, 130 for cancellation and 1 otherwise.
+JSON output contains one result and no raw process output. A complete check exits
+0 with `verdict: verified` or, for an explicit signed-in profile check, with
+`profileVerification: passed`. Exit codes are 2 for `refused` or `invalid`,
+130 for cancellation and 1 otherwise.
 No verification result grants Apply approval or organization authority.
 
 Launching sessions also requires explicit `maxTurns` and `maxEstimatedCostUsd`
@@ -437,8 +463,8 @@ overshoot and differ from actual charges. A first-session overshoot can reduce
 or exhaust session two's remaining allowance. Neither the threshold nor the
 deadline is an actual-charge hard cap. Limit termination produces incomplete
 acceptance, even if some proof already passed, and follows the same owned-process
-cleanup. Dedicated identity, exact artifacts, numeric limits and execution
-authorization still require independent operator selection.
+cleanup. The operator selects the exact artifacts and numeric limits and
+authorizes execution. The verification bindings pin the captured sign-in.
 
 The [Claude finite-limit assessment](https://github.com/samartomar/aih-core/blob/main/docs/native-claude-finite-limits.md)
 documents the implemented estimated stopping semantics, their limitations and
@@ -450,9 +476,9 @@ client must match the positional client. `--host-bindings <host-json-file>`
 accepts only `testIdentity` and `configurationSources`, independently selected
 by a trusted Node host. Embedded paths are absolute. These files are bounded
 strict UTF-8 JSON, reject duplicate keys and links, and are never echoed.
-No ambient credentials, arbitrary commands, callbacks, environment maps or
-collector endpoints are accepted. Dedicated OAuth provisioning is an operator
-step outside verification; the normal user profile is never its credential source.
+Core stages the OAuth file identified by the explicit verification bindings and
+excludes ambient credentials. Arbitrary commands, callbacks, environment maps
+and collector endpoints are outside this interface.
 
 For supplied Claude bundles, the fixed installed adapter derives verifier-owned
 user settings from the independently verified server and query identities. It
@@ -557,10 +583,11 @@ The Windows candidate names Claude Code 2.1.285 on Windows x64
 (`10.0.26200`). The package includes a bounded Windows Job launcher, OS-bound
 named-pipe peer observation and an explicit protected cell-local OAuth file path.
 Facility availability requires actual probes; missing or changed helper/runtime
-bytes fail closed. Dedicated identity still requires operator provisioning and
-same-session authentication evidence. The candidate has no whole-client isolation
-mechanism, so useful hygiene evidence remains incomplete/unverified. See
-[Windows facilities and dedicated identity preparation](docs/native-windows-verification.md).
+bytes fail closed. The operator starts a fresh sign-in on the machine or guest
+running the check. Each session must provide its own authentication evidence.
+The candidate has no whole-client isolation mechanism, so useful hygiene
+evidence remains incomplete/unverified. See
+[Windows facilities and sign-in preparation](docs/native-windows-verification.md).
 The Linux x64 WSL2 candidate wraps the entire workload with the pinned AIH Core
 build of Anthropic Sandbox Runtime `0.0.78-aihq.1`. The bundled Linux kernel
 observer checks process ownership, authenticated IPC and cleanup. The candidate
@@ -659,11 +686,11 @@ const removal = await prepareRemoval({ target: { project: '/work/app' }, scope: 
   failed, or was `not-attempted` because of a failure it depends on) stays `interrupted`, as the next Prepare finishes
   it, and carries `lastRun: { runId, outcome: 'failed' | 'not-attempted', reason? }`; an install a run stopped in the
   middle of (a crash, a cancel, a stale review) has none.
-  A run stopped between publishing a new file and removing its staged name (`.aih-owned-file.<pid>.<uuid>.tmp`, in
-  the same folder) leaves that file with two names. The next Prepare, removal or update preparation removes the staged
-  name first, only when the receipt holds the file as a pending write with that identity, those are its only two
-  names, and the file is not itself named like a staged file. Any other file with more than one name is refused
-  (`unsafe-path`).
+  Fresh Prepare, removal and update preparation can recover an interrupted write when the recorded directory
+  and file identities still match. On supported Windows filesystems, closing a stopped writer releases its initial
+  temporary name. Recovery can then remove the exact recorded staging name before or after publication.
+  Old receipts that record only a published file's identity can recover its proven pair of hard links.
+  Other unexpected hard links are refused (`unsafe-path`). State and recovery below describes the fallback.
 - **Removal** names the place: a user-scope removal releases the claims of the project in `target.project` (or of
   requests that named none). With `clis`, only those CLIs' claims go; a management id with no claim for those CLIs is
   `absent`. A claim whose steps recorded no `clis` can't be split: removal by CLI is refused
@@ -848,6 +875,13 @@ such as Claude's `extraKnownMarketplaces` and `enabledPlugins`), each naming the
   also installed on its own keeps that install: the
   block goes and the file is as it was (a file Core created goes with its last block; a line break Core added after
   your last line stays). Removing the whole plugin also removes its items' switch-offs.
+- **Enterprise.** Each direction is reviewed on its own at user scope for the recorded CLI and a single plugin claim
+  belonging to the target. The organization must permit the exact skill and pin the claim's Catalog revision.
+  A prohibition blocks either change, and a matching requirement blocks switching off. The review's
+  `organization.pluginSkill` names `{ direction, framework, item }` so callers can distinguish admission of the
+  configuration effect from ordinary removal of a receipt. Apply reads the same policy again. For a whole
+  plugin with recorded switch-offs, Core requires a recorded uninstall command and checks plugin absence before
+  releasing the switch-offs. An unverified uninstall could leave the plugin installed and turn its skills back on.
 - **Not yet:** a local plugin whose CLI can switch one item off (no Catalog profile has that route today). Whether a real
   Codex honours the block is a pending live check.
 
@@ -1326,9 +1360,14 @@ framework selectors.
 
 Environment work takes the shared review and run: `prepare` returns `ready`, `partial`, `blocked`, `refused`, `invalid`
 or `unsupported-version`, the review is `urn:aihq:core:review:0.1.0` with `request` set to `repair`, `export` or
-`macos-session`, and `apply` returns `urn:aihq:core:run:0.1.0`. Each request is carried out by the retained repair,
-trust or session preparation below, so source, host, target and custody checks, restoration and managed removal are
-unchanged. Standalone repair takes no organization document.
+`macos-session`, and `apply` returns `urn:aihq:core:run:0.1.0`. The retained repair, trust and session preparations
+enforce the source, host, target and custody checks for managed changes and removal. Standalone repair takes no
+organization document.
+
+On Windows, shipped trust repairs record the prior user environment value and its registry type before changing it.
+A reviewed removal restores that value, or removes a value that was originally absent, after checking the current
+value and its type still match the repair. The removal preserves later edits. If an older repair has no recorded prior
+value, its removal review names the setting it leaves in place.
 
 ```js
 import { prepare, apply } from '@aihq/core';
@@ -1531,6 +1570,8 @@ report yourself before sharing it — nothing shares it for you.
 Core uses the current account's `~/.aih/core` for protected ownership records, recovery manifests, private original-file snapshots and redacted run history. Required state protection or persistence failure prevents/marks incomplete the affected mutation. The public run reports history persistence separately as `history.status`: `recorded`, `disabled` or `not-recorded`; a size refusal also names `limit: "history-bytes"`. One history record holds the redacted run result and is at most 1 MiB (1,048,576 bytes), the bound of every file in Core's state except an ownership record; a larger result reports `history.status: "not-recorded"` with `limit: "history-bytes"`. An ownership record is at most 2 MiB (2,097,152 bytes) as stored. It holds a member for each file of each tool's copy of each selection, so it grows with tools × items × files, and it is stored without what it can derive from itself: a file member's descriptor (its key, or just its path where that differs from the key in case, as on Windows), a claim's management ID and sets and requires when they are its owner's and its selection record's, each item's typed members, and Catalog facts shared by the tool copies of one item (stored once). A Prepare whose record would exceed the bound, or the record's 8,192 members, 4,096 selection records or 4,096 items, is `blocked` with `SOURCE_LIMIT` reason `custody-record-limit` before any effect. A policy Prepare's record names a required selection once: an operation that requires every operation of another selection lists that selection in `requiresSelections` (every operation of the record's review with that `selectionId`) and keeps its other required ids in `requires`, so the two together are exactly the reviewed requirements. The record also leaves out `operationSelections` when each entry is the review operation at its position, with that operation's `selectionId` and the rest of its `id`. Set `controls.logging: 'off'` to suppress routine history; required ownership and recovery records are still written.
 
 New files use reviewed mode 0600 by default and newly needed parent directories use 0700 on POSIX; Windows files inherit the selected directory's ACL. Core's private state has restricted ownership/ACLs. A recovery manifest points to private original-file snapshots for manual inspection; it is never a resumable plan.
+
+For journaled install writes, Core stages the file in the destination directory and records its identity before writing payload bytes. On Windows filesystems that support delete-on-close and hard links, the operating system removes the first staging name when Core closes the file handle or the installer stops. Core records the identity before creating a second name that survives the close. The next Prepare can remove that second name after an interruption by verifying the recorded identity. When those filesystem features are unavailable, a stop before the identity is recorded can leave an empty staging file that Core preserves. Core also preserves unrecorded staging entries left by older versions.
 
 Core removes a removal run's recovery folder only after a complete, verified cleanup: at least one cleanup member was checked, every checked member is `absent` or `present-matching`, and no content or claim was kept. Failed, partial or kept removals retain recovery data; an unsuccessful recovery-folder cleanup retains it too. There is no automatic expiry of retained recovery data or run history. The public `urn:aihq:core:run:0.1.0` result exposes `steps`, `members` and `history`, not the internal engine's historical `recovery`, `record` or `diagnostics` fields. Use [member outcomes](#what-each-result-status-lets-you-claim) for delivery claims and the [state location](#published-state-location) for protected state discovery.
 

@@ -12,6 +12,8 @@ export type NativeVerificationDefinition = {
   lifecycleId: 'windows-job.v1' | 'posix-group.v1' | 'linux-srt.v1';
   isolation: { mechanism: 'none' | 'client-native' | 'vendor-runtime'; observerId: string | null; documentation: string[] };
   evidenceSha256: string | null;
+  authenticationMode?: 'signed-in-profile';
+  executableSha256?: string;
 };
 export type NativeTestIdentity = {
   schema: 'urn:aihq:harness:native-test-identity:1.0.0'; id: string; client: 'claude';

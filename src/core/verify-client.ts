@@ -21,6 +21,7 @@ export interface NativeVerificationRequest010 {
   schema: typeof NATIVE_VERIFICATION_REQUEST;
   /** A tool registry id, such as `claude-code`. */
   client: string;
+  model?: string;
   maxTurns?: number;
   maxEstimatedCostUsd?: number;
   configuration?:
@@ -36,7 +37,7 @@ export type NativeVerificationResult010 = Omit<NativeVerificationResult, 'schema
   reason?: string;
   /** How far an `ok` check got; `null` when nothing was checked. */
   completion: 'complete' | 'incomplete' | 'cancelled' | null;
-  client: { id: string | null; observedVersion: string | null };
+  client: Omit<NativeVerificationResult['client'], 'id'> & { id: string | null };
 };
 export type NativeVerificationControls010 = NativeVerificationControls;
 

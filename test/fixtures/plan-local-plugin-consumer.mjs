@@ -73,4 +73,113 @@ await check('the aih CLI switches one Codex plugin skill off and on again, keepi
   assert.equal(readFileSync(config, 'utf8'), yours);
 });
 
+await check('Enterprise uses the recorded native skill, exact policy permit and revision for each direction', async () => {
+  const item = ITEM, framework = 'superpowers', switchId = `${framework}.switch-off.${item}`;
+  const target = { client: { id: 'codex', surface: 'cli' } };
+  const config = join(homedir(), '.codex', 'config.toml');
+  const original = readFileSync(config, 'utf8');
+  const pin = codexPluginRequest().plan.data;
+  const policyPath = join(here, 'plugin-organization.json');
+  const controls = { organization: { provider: 'local', path: policyPath }, logging: 'off' };
+  const permit = { id: 'permit-this-skill', obligation: 'permitted', scopes: ['user'], clients: ['codex'], content: { item, framework, kind: 'skill' } };
+  const policy = (entries, catalogPin = pin) => writeFileSync(policyPath, JSON.stringify({
+    schema: 'urn:aihq:core:organization:0.1.0', id: 'plugin-policy', entries, sources: { published: [catalogPin] },
+  }));
+  const request = { mode: 'enterprise', target, scope: 'user' };
+  const off = () => prepareRemoval({ ...request, removals: [{ managementId: framework, item }],
+    resolutions: [{ managementId: framework, item, choice: 'switch-off' }] }, controls);
+  const on = () => prepareRemoval({ ...request, removals: [{ managementId: switchId }] }, controls);
+  const change = direction => ({ direction, framework, item });
+  const denied = (result, direction, code) => {
+    assert.equal(result.code, 'AUTHORITY_DENIED', JSON.stringify(result));
+    assert.equal(result.handle, undefined);
+    assert.equal(conforms(result.review).organization.admitted, false);
+    assert.deepEqual(result.review.organization.pluginSkill, change(direction));
+    assert.ok(result.review.organization.denials.some(entry => entry.reason === code), JSON.stringify(result.review.organization));
+  };
+  policy([]);
+  denied(await off(), 'off', 'plugin-skill-not-permitted');
+  policy([permit]);
+  const wrongCli = await prepareRemoval({ ...request, target: { client: { id: 'claude-code', surface: 'cli' } },
+    removals: [{ managementId: framework, item }], resolutions: [{ managementId: framework, item, choice: 'switch-off' }] }, controls);
+  denied(wrongCli, 'off', 'target-unknown');
+  policy([permit], { ...pin, commit: 'e'.repeat(40) });
+  denied(await off(), 'off', 'source-pin');
+  policy([permit, { ...permit, id: 'require-this-skill', obligation: 'required' }]);
+  denied(await off(), 'off', 'plugin-skill-required');
+  policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
+  denied(await off(), 'off', 'prohibited');
+  assert.equal(readFileSync(config, 'utf8'), original);
+  policy([permit]);
+  const disable = await off();
+  assert.deepEqual(conforms(disable.review).organization.pluginSkill, change('off'));
+  assert.equal(disable.review.organization.admitted, true);
+  policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
+  const stale = await apply(disable.handle, approve(disable.review), controls);
+  assert.deepEqual([stale.completion, stale.changed], ['rejected', 'policy']);
+  assert.equal(readFileSync(config, 'utf8'), original);
+  policy([permit]);
+  const fresh = await off();
+  const disabled = conforms(await apply(fresh.handle, approve(fresh.review), controls));
+  assert.equal(disabled.steps[0].verification.reason, 'readback-matched');
+  assert.ok(disabled.organization);
+  const changed = readFileSync(config, 'utf8');
+  policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
+  denied(await on(), 'on', 'prohibited');
+  assert.equal((await prepareRemoval({ ...request, removals: [{ managementId: switchId }, { managementId: 'unknown' }] }, controls)).handle, undefined);
+  assert.equal(readFileSync(config, 'utf8'), changed);
+  policy([permit, { ...permit, id: 'require-this-skill', obligation: 'required' }]);
+  const enable = await on();
+  assert.deepEqual(conforms(enable.review).organization.pluginSkill, change('on'));
+  assert.equal(enable.review.organization.admitted, true);
+  const restored = conforms(await apply(enable.handle, approve(enable.review), controls));
+  assert.equal(restored.completion, 'complete');
+  assert.equal(restored.organization.fulfilment[0].status, 'fulfilled');
+  assert.equal(readFileSync(config, 'utf8'), original);
+  assert.deepEqual((await list({ target, scope: 'user' })).entries.map(entry => entry.managementId), [framework]);
+  policy([permit]);
+  const again = await off();
+  assert.equal((await apply(again.handle, approve(again.review), controls)).completion, 'complete');
+  // Exit success without an absence check cannot justify removing a protected switch-off.
+  policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
+  const removeWhole = () => prepareRemoval({ ...request, removals: [{ managementId: framework }] }, controls);
+  const unverified = await removeWhole();
+  assert.equal(unverified.code, 'switch-off-removal-unverified', JSON.stringify(unverified));
+  assert.equal(unverified.handle, undefined);
+  assert.equal(readFileSync(config, 'utf8'), changed);
+  policy([permit]);
+  const separately = await on();
+  assert.equal((await apply(separately.handle, approve(separately.review), controls)).completion, 'complete');
+  const ordinary = await removeWhole();
+  assert.ok(ordinary.handle, 'ordinary whole-plugin removal remains available without a switch-off');
+  assert.equal((await apply(ordinary.handle, approve(ordinary.review), controls)).completion, 'complete');
+  // A recorded presence check can prove absence. A command that exits successfully but leaves the plugin present keeps the switch-off.
+  const checkedPlan = codexPluginRequest();
+  const presence = { argv: ['codex', 'plugin', 'list'], expect: '<plugin>@<marketplace-name>' };
+  checkedPlan.profiles[0].plugins.verify = presence;
+  checkedPlan.plan.plan[0].verify = presence;
+  const checkedInstall = await prepare(checkedPlan);
+  assert.equal((await apply(checkedInstall.handle, approve(checkedInstall.review))).completion, 'complete');
+  const protectedSkill = await off();
+  assert.equal((await apply(protectedSkill.handle, approve(protectedSkill.review), controls)).completion, 'complete');
+  policy([permit, { ...permit, id: 'deny-this-skill', obligation: 'prohibited' }]);
+  const noOp = await removeWhole();
+  const previousMode = process.env.FAKE_CLIENT_MODE;
+  try {
+    process.env.FAKE_CLIENT_MODE = 'uninstall-noop';
+    const failed = await apply(noOp.handle, approve(noOp.review), controls);
+    assert.equal(failed.completion, 'incomplete', JSON.stringify(failed));
+    assert.equal(failed.steps[0].verification.reason, 'readback-present');
+  } finally {
+    if (previousMode === undefined) delete process.env.FAKE_CLIENT_MODE; else process.env.FAKE_CLIENT_MODE = previousMode;
+  }
+  assert.equal(readFileSync(config, 'utf8'), changed);
+  const whole = await removeWhole();
+  assert.ok(whole.handle, JSON.stringify(whole));
+  assert.equal(whole.review.organization.pluginSkill, undefined);
+  assert.equal((await apply(whole.handle, approve(whole.review), controls)).completion, 'complete');
+  assert.deepEqual((await list({ target, scope: 'user' })).entries, []);
+  assert.equal(readFileSync(config, 'utf8'), original);
+});
+
 console.log(JSON.stringify({ status: 'passed', checks }));

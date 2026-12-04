@@ -418,12 +418,33 @@ export function prepareRepairDefinition(request) {
 }
 
 /**
- * The Windows user environment values (`HKCU\Environment`, set with setx) that go with a repair's recorded shell
- * profile blocks on Windows. Removing the repair leaves them as they are, so its removal review names them.
+ * Names the Windows user environment values that older repairs set with setx alongside their recorded shell
+ * profile blocks. Removal names those legacy values when there is no exact preimage to restore.
  */
 export function windowsUserEnvironmentKept(blockIds) {
   const values = { 'node-ca': ['NODE_EXTRA_CA_CERTS'], 'node-system-ca': ['NODE_USE_SYSTEM_CA'], 'python-ca': ['SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'] };
   return [...new Set(blockIds.flatMap(id => Object.hasOwn(values, id) ? values[id] : []))];
+}
+
+/** Fixed user-environment effects taken from installed Windows repair recipes. */
+export function windowsRepairEnvironmentBindings(managementId, variantRef) {
+  const definition = repairIndex.find(item => item.managementId === managementId);
+  const bindings = new Map();
+  for (const variant of definition?.variants ?? []) {
+    if (variant.os !== 'win32' || variantRef !== undefined && variant.recipeRef !== variantRef) continue;
+    for (const operation of shippedRecipes.get(variant.recipeRef)?.operations ?? []) {
+      if (operation.kind !== 'process.run') continue;
+      for (const effect of operation.effects ?? []) {
+        const name = /^HKCU\\Environment\\([A-Z_][A-Z0-9_]{0,127})$/.exec(effect)?.[1];
+        if (name) bindings.set(`${operation.id}\0${name}`, { operationId: operation.id, name });
+      }
+    }
+  }
+  return [...bindings.values()];
+}
+
+export function windowsRepairEnvironmentManagementIds() {
+  return repairIndex.map(item => item.managementId).filter(id => windowsRepairEnvironmentBindings(id).length);
 }
 
 /** Fixed, read-only host observations selected by the installed repair definition. */
