@@ -513,10 +513,10 @@ test('the trusted adapter records an unresolved pre-client facility receipt', as
   assert.deepEqual(recorded, [{ cleanup: receipt, startedAt: 123 }]);
 });
 
-test('the shared bundled fixture binds every registered definition through its fixed parser', () => {
+test('the shared bundled fixture binds both provisioning-based definitions through its fixed parser', () => {
   const runtime = installed.createNativeRuntime(installed, { readPinned(path) { return readFileSync(path); },
     Stop: class extends Error { constructor(reason) { super(reason); this.reason = reason; } } });
-  const materials = installed.nativeVerificationDefinitions.map(definition => {
+  const materials = installed.nativeVerificationDefinitions.filter(definition => !definition.authenticationMode).map(definition => {
     const material = runtime.nativeBundledFixture(definition, { check() {} });
     assert.equal(material.scope, 'bundled-mechanism');
     // The shared fixture names the fixed parser, never one platform definition.
@@ -559,6 +559,10 @@ test('native state paths enumerate only fixed client-owned state, never loading 
   for (const definition of installed.nativeVerificationDefinitions) {
     const state = runtime.nativeStatePaths(definition);
     assert.deepEqual(Object.keys(state).sort(), ['home', 'project']);
+    if (definition.authenticationMode === 'signed-in-profile') {
+      assert.deepEqual(state, { home: [], project: [] });
+      continue;
+    }
     assert.ok(state.home.length + state.project.length > 0, 'ordinary client-owned state must be allowed to change');
     for (const root of ['home', 'project']) for (const entry of state[root]) {
       assert.deepEqual(Object.keys(entry).sort(), entry.kind === undefined ? ['exclusions', 'inspected', 'path'] : ['exclusions', 'inspected', 'kind', 'path']);

@@ -11,13 +11,15 @@ const eventBuckets = new Map([['api_request', 'apiRequest'], ['api_error', 'apiE
 const eventBucket = name => typeof name === 'string'
   ? eventBuckets.get(name.startsWith('claude_code.') ? name.slice('claude_code.'.length) : name) ?? 'other' : 'other';
 const increment = (counts, key) => { counts[key] = Math.min(1000000, counts[key] + 1); };
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
-function attributesOf(record) {
+function attributesOf(record, clientOwned) {
   const map = new Map();
   if (!Array.isArray(record.attributes)) return map;
   for (const item of record.attributes) {
     if (!isRecord(item) || typeof item.key !== 'string') continue;
-    if (item.key === 'user.account_uuid' || item.key === 'organization.id') {
+    if (item.key === 'user.account_uuid' || item.key === 'organization.id' ||
+        clientOwned && ['user.email', 'session.id', 'model'].includes(item.key)) {
       // Null is present-but-invalid, never absence. Repeated keys stay invalid even if values match.
       const valid = !map.has(item.key) && isRecord(item.value) && Object.keys(item.value).length === 1 &&
         typeof item.value.stringValue === 'string' && item.value.stringValue !== '';
@@ -41,7 +43,8 @@ function eventMs(record) {
   return Number(BigInt(nano) / 1000000n);
 }
 
-export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutMs = nativeBounds.collectorBodyTimeoutMs }) {
+export function createClaudeCollector({ sessionId = null, expected, clientOwned = false, expectedModel,
+  bodyTimeoutMs = nativeBounds.collectorBodyTimeoutMs }) {
   const token = randomBytes(32).toString('hex');
   const probeToken = randomBytes(32).toString('hex');
   let boundSession = sessionId;
@@ -127,7 +130,7 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
         for (const scope of isRecord(resource) && Array.isArray(resource.scopeLogs) ? resource.scopeLogs : []) {
           for (const record of isRecord(scope) && Array.isArray(scope.logRecords) ? scope.logRecords : []) {
             increment(stats, 'events');
-            const attrs = isRecord(record) ? attributesOf(record) : new Map();
+            const attrs = isRecord(record) ? attributesOf(record, clientOwned) : new Map();
             const bucket = eventBucket(attrs.get('event.name'));
             increment(stats.eventNames, bucket);
             state.events += 1;
@@ -136,7 +139,9 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
             // Keep only attribution and identity flags for timing diagnostics across all event buckets.
             // Binding is deferred until the client's init record supplies the native session ID.
             state.identityEvents.push({ tag: attribution(attrs.get('session.id')),
-              conflict: (attrs.has('user.account_uuid') && attrs.get('user.account_uuid') !== expected.accountUuid) ||
+              conflict: (attrs.has('user.account_uuid') && (clientOwned && expected.accountUuid === undefined
+                ? !UUID.test(attrs.get('user.account_uuid') ?? '') : attrs.get('user.account_uuid') !== expected.accountUuid)) ||
+                (clientOwned && expected.email !== undefined && attrs.has('user.email') && attrs.get('user.email') !== expected.email) ||
                 (attrs.has('organization.id') && attrs.get('organization.id') !== expected.organizationId),
               accountPresent: attrs.has('user.account_uuid'), accountMatches: attrs.get('user.account_uuid') === expected.accountUuid,
               organizationPresent: attrs.has('organization.id'), organizationMatches: attrs.get('organization.id') === expected.organizationId });
@@ -149,6 +154,8 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
             // The native session ID is only known after the client's init record, so binding is deferred.
             state.candidates.push({ session: attrs.get('session.id') ?? null, request, account: attrs.get('user.account_uuid') ?? null,
               org: attrs.get('organization.id') ?? null, accountPresent: attrs.has('user.account_uuid'), organizationPresent: attrs.has('organization.id'),
+              ...(clientOwned ? { emailMatched: expected.email === undefined || attrs.get('user.email') === expected.email,
+                model: !attrs.has('model') ? 'missing' : attrs.get('model') === expectedModel ? 'matched' : 'mismatch' } : {}),
               invalidAttribute: (attrs.has('user.account_uuid') && attrs.get('user.account_uuid') === null) ||
                 (attrs.has('organization.id') && attrs.get('organization.id') === null), atMs: eventMs(record), received });
           }
@@ -199,6 +206,7 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
     const qualifyingSuccesses = { telemetryIdentity: 0, provisioningBound: 0 };
     const { identityByEvent, firstMatchingEventIndex, boundSessionEvents, conflict: identityConflict } = identityTiming();
     let matched = 0, duplicates = 0, ignored = state.ignored, conflict = identityConflict;
+    let accountUuid, modelMismatch = false, modelMissing = false;
     const mine = boundSession === null ? [] : state.candidates.filter(candidate => candidate.session === boundSession);
     const wrongSession = state.candidates.length - mine.length;
     for (const candidate of state.candidates) {
@@ -206,7 +214,8 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
         increment(apiRequestRejected, candidate.session ? 'wrongSession' : 'missingSession');
     }
     for (const candidate of mine) {
-      const identityOk = !candidate.invalidAttribute && (candidate.account === null || candidate.account === expected.accountUuid) &&
+      const identityOk = !candidate.invalidAttribute && (candidate.account === null ||
+        (expected.accountUuid === undefined && clientOwned ? UUID.test(candidate.account) : candidate.account === expected.accountUuid)) &&
         (candidate.org === null || candidate.org === expected.organizationId);
       if (!identityOk) conflict = true;
       if (!candidate.accountPresent) increment(apiRequestIdentity, 'accountAbsent');
@@ -215,7 +224,7 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
       else if (candidate.org !== null && candidate.org !== expected.organizationId) increment(apiRequestIdentity, 'organizationDifferent');
       if (candidate.invalidAttribute) increment(apiRequestIdentity, 'invalidAttribute');
       const key = candidate.request;
-      const identitySignature = JSON.stringify([candidate.account, candidate.org, candidate.invalidAttribute]);
+      const identitySignature = JSON.stringify([candidate.account, candidate.org, candidate.invalidAttribute, candidate.emailMatched, candidate.model]);
       if (seen.has(key)) {
         duplicates += 1;
         if (seen.get(key) !== identitySignature) conflict = true;
@@ -226,13 +235,24 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
         candidate.received >= startedMono && candidate.received <= closeMono;
       if (!inWindow) { increment(apiRequestRejected, 'outsideWindow'); ignored += 1; continue; }
       if (identityOk) {
+        if (clientOwned) {
+          if (!candidate.account || candidate.org !== expected.organizationId || !candidate.emailMatched) continue;
+          if (accountUuid !== undefined && accountUuid !== candidate.account) conflict = true;
+          accountUuid = candidate.account;
+          modelMismatch ||= candidate.model === 'mismatch';
+          modelMissing ||= candidate.model === 'missing';
+          if (candidate.model !== 'matched') continue;
+          matched += 1;
+          increment(qualifyingSuccesses, 'telemetryIdentity');
+          continue;
+        }
         matched += 1;
         increment(qualifyingSuccesses, candidate.account === expected.accountUuid && candidate.org === expected.organizationId
           ? 'telemetryIdentity' : 'provisioningBound');
       }
     }
     return { matched, duplicates, ignored, conflict, wrongSession, apiRequestRejected, apiRequestIdentity, qualifyingSuccesses,
-      identityByEvent, firstMatchingEventIndex, boundSessionEvents };
+      identityByEvent, firstMatchingEventIndex, boundSessionEvents, accountUuid, modelMismatch, modelMissing };
   };
   const diagnostics = result => ({ requests: stats.requests, accepted: stats.accepted, rejected: { ...stats.rejected },
     contentTypes: { ...stats.contentTypes }, contentEncodings: { ...stats.contentEncodings }, events: stats.events,
@@ -257,7 +277,7 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
     bindSession(id) { boundSession = typeof id === 'string' ? id : null; },
     snapshot({ launchedAtMs, closedAtMs }) {
       const result = evaluate({ launchedAtMs, closedAtMs }, performance.now());
-      return { outcome: 'unavailable', reason: state.violation ? 'limit-exceeded' : result.conflict ? 'identity-conflict' :
+      return { outcome: 'unavailable', reason: state.violation ? 'limit-exceeded' : result.conflict ? 'identity-conflict' : result.modelMismatch ? 'model-mismatch' :
         result.matched === 0 && result.wrongSession > 0 ? 'identity-session-mismatch' : 'authentication-unavailable',
         counts: { requests: state.requests, events: Math.min(state.events, nativeBounds.collectorEvents),
           matched: result.matched, wrongSession: result.wrongSession, duplicates: result.duplicates, ignored: result.ignored }, bytes: state.bytes,
@@ -284,9 +304,12 @@ export function createClaudeCollector({ sessionId = null, expected, bodyTimeoutM
       if (wasCancelled) reason = 'cancelled';
       else if (state.violation) reason = 'limit-exceeded';
       else if (result.conflict) reason = 'identity-conflict';
+      else if (result.modelMismatch) reason = 'model-mismatch';
+      else if (clientOwned && result.matched === 0 && result.modelMissing) reason = 'model-unobservable';
       else if (result.matched === 0) reason = result.wrongSession > 0 ? 'identity-session-mismatch' : 'authentication-unavailable';
       authenticationPassed = reason === 'observed';
-      return { outcome: reason === 'observed' ? 'passed' : 'unavailable', reason, counts, bytes: state.bytes, stats: diagnostics(result) };
+      return { outcome: reason === 'observed' ? 'passed' : 'unavailable', reason, counts, bytes: state.bytes, stats: diagnostics(result),
+        ...(clientOwned && authenticationPassed ? { accountUuid: result.accountUuid } : {}) };
     }
   };
 }

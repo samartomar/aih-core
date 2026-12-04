@@ -1,7 +1,7 @@
 // Claude Code adapter pieces: stream-json parser, fixed environment, prompt and managed-settings observation.
 // Message shapes follow Claude's public headless/monitoring documentation and are unverified against a
 // native run: the descriptor stays a candidate until an evidence-bound change says otherwise.
-import { closeSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, readdirSync } from 'node:fs';
 import { posix, win32, join } from 'node:path';
 import { canonicalJson, isRecord, parseStrictJson } from './canonical.mjs';
 import { nativeBounds } from './contracts.mjs';
@@ -52,7 +52,7 @@ const classifyError = value => {
     ...textOf(message.content), ...(Array.isArray(value.errors) ? value.errors : [])].filter(text => typeof text === 'string'));
 };
 
-export function createClaudeStreamParser({ serverName, attestTool, queryTool, expectedAnswer, markerSha256, challenge, expectedModel,
+export function createClaudeStreamParser({ serverName, attestTool, queryTool, expectedAnswer, markerSha256, challenge, expectedModel, profileChallenge = false,
   maxBytes = nativeBounds.childOutputBytes, maxRecordBytes = nativeBounds.childRecordBytes }) {
   const prefix = `mcp__${serverName}__`;
   const expectedAnswerSha256 = sha256(expectedAnswer);
@@ -64,6 +64,7 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
   let pending = '';
   const stop = status => { if (state.status === 'ok') state.status = status; };
   let modelMatched = false, modelMismatch = false;
+  let profileToolsElided = false, profileAnswerSeen = false, profileAnswerMismatch = false, profileResult = false;
   const observeModel = (model, provider) => {
     if (model === undefined || provider && model === '<synthetic>') return;
     if (model !== expectedModel) modelMismatch = true;
@@ -84,6 +85,8 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
     }
     if (typeof value.session_id === 'string') state.ids.add(value.session_id);
     if (value.type === 'system' && value.subtype === 'init') {
+      if (profileChallenge) profileToolsElided = !state.initSeen && Array.isArray(value.tools) && value.tools.length === 0 &&
+        Array.isArray(value.mcp_servers) && value.mcp_servers.length === 0 && value.permissionMode === 'default';
       state.initSeen = true;
       state.sessionId = typeof value.session_id === 'string' && SESSION_RE.test(value.session_id) ? value.session_id : null;
       // Init can contradict the selection. Only provider responses can establish a match.
@@ -106,6 +109,13 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
     } else if (value.type === 'assistant' && isRecord(value.message) && Array.isArray(value.message.content)) {
       if (expectedModel && state.sessionId && value.session_id === state.sessionId && !errorMessage)
         observeModel(value.message.model, true);
+      if (profileChallenge && state.sessionId && value.session_id === state.sessionId && !errorMessage && value.message.model === expectedModel) {
+        const texts = textOf(value.message.content);
+        if (texts.length) {
+          profileAnswerSeen = true;
+          profileAnswerMismatch ||= texts.length !== 1 || texts[0] !== challenge;
+        }
+      }
       for (const block of value.message.content) {
         if (!isRecord(block) || block.type !== 'tool_use' || typeof block.id !== 'string' || typeof block.name !== 'string') continue;
         if (block.name === prefix + attestTool) calls.set(block.id, { role: 'attest' });
@@ -143,6 +153,8 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
       state.resultSeen = true;
       state.resultSubtype = typeof value.subtype === 'string' ? value.subtype.slice(0, 64) : null;
       state.resultIsError = typeof value.is_error === 'boolean' ? value.is_error : null;
+      if (profileChallenge) profileResult = value.session_id === state.sessionId && value.subtype === 'success' &&
+        value.is_error === false && value.result === challenge;
       if (expectedModel && state.sessionId && value.session_id === state.sessionId && value.subtype === 'success' && value.is_error === false && isRecord(value.modelUsage)) {
         for (const [model, usage] of Object.entries(value.modelUsage)) {
           // A key alone can describe a configured model. Positive output use supplies independent evidence.
@@ -178,6 +190,11 @@ export function createClaudeStreamParser({ serverName, attestTool, queryTool, ex
     attestationReturned: state.attestationReturned, answerReturned: state.answerReturned, answerSha256: state.answerSha256,
     resultSeen: state.resultSeen, resultSubtype: state.resultSubtype, resultIsError: state.resultIsError, errorClass: state.errorClass,
     resultLimitReason: state.resultLimitReason,
+    ...(profileChallenge ? {
+      profileRestrictionsObserved: profileToolsElided && state.unselected.length === 0 && calls.size === 0,
+      profileChallengeMatched: finalized && profileAnswerSeen && !profileAnswerMismatch && profileResult &&
+        state.resultCount === 1 && !state.usageAmbiguous && state.status === 'ok' && [...state.ids].every(id => id === state.sessionId),
+    } : {}),
     ...(expectedModel ? { modelObservation: modelMismatch ? 'mismatch' : finalized && modelMatched && state.status === 'ok' &&
       state.resultCount === 1 && !state.usageAmbiguous && [...state.ids].every(id => id === state.sessionId) ? 'matched' : 'unobservable' } : {}),
     resultUsageInvalid: state.resultSeen && (state.status !== 'ok' || state.usageAmbiguous || state.usage === null),
@@ -243,15 +260,15 @@ export function buildClaudeEnvironment({ platform, hostEnv, homeDir, scratchDir,
     CLAUDE_CODE_DISABLE_FAST_MODE: '1',
     // Await configured MCP connections before init/first turn in the pinned client, in both sessions.
     MCP_CONNECTION_NONBLOCKING: 'false',
-    CLAUDE_CODE_ENABLE_TELEMETRY: '1', OTEL_LOGS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json',
+    ...(telemetry ? { CLAUDE_CODE_ENABLE_TELEMETRY: '1', OTEL_LOGS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json',
     OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: 'http/json',
     // Per-signal OTLP endpoints are used as-is; only the generic endpoint appends /v1/logs.
     OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${telemetry.endpoint}/v1/logs`,
     OTEL_EXPORTER_OTLP_LOGS_HEADERS: `Authorization=Bearer ${telemetry.token}`,
     OTEL_LOGS_EXPORT_INTERVAL: '1000', OTEL_METRICS_EXPORTER: 'none', OTEL_TRACES_EXPORTER: 'none',
     CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: '0', OTEL_LOG_USER_PROMPTS: '0', OTEL_LOG_TOOL_DETAILS: '0',
-    OTEL_LOG_TOOL_CONTENT: '0', OTEL_LOG_RAW_API_BODIES: '0',
-    AIHQ_NATIVE_EVIDENCE_CHANNEL: evidence.endpoint, AIHQ_NATIVE_EVIDENCE_TOKEN: evidence.token
+    OTEL_LOG_TOOL_CONTENT: '0', OTEL_LOG_RAW_API_BODIES: '0' } : {}),
+    ...(evidence ? { AIHQ_NATIVE_EVIDENCE_CHANNEL: evidence.endpoint, AIHQ_NATIVE_EVIDENCE_TOKEN: evidence.token } : {})
   });
   // Dedicated credential channel: Claude reads and refreshes its file credential only under this exact
   // owned directory. The caller names it relative to HOME; nothing ambient or global is consulted.
@@ -283,10 +300,14 @@ function readBounded(file) {
 
 // Observe file-based managed policy only. Registry/MDM/server-managed sources are not readable here, so
 // `file-sources-clear` is never proof that no restriction exists.
-export function observeClaudeManagedSettings({ platform = process.platform, directory = MANAGED_DIRECTORY[platform] } = {}) {
+export function observeClaudeManagedSettings({ platform = process.platform, directory = MANAGED_DIRECTORY[platform], forbidManagedMcp = false } = {}) {
   const limitations = ['registry-mdm-and-server-managed-sources-unobserved'];
   if (!directory) return { outcome: 'unreadable', limitations };
   let restricted = false, unreadable = false;
+  if (forbidManagedMcp) {
+    try { lstatSync(join(directory, 'managed-mcp.json')); restricted = true; }
+    catch (error) { if (error.code !== 'ENOENT') unreadable = true; }
+  }
   const files = [join(directory, 'managed-settings.json')];
   try {
     for (const name of readdirSync(join(directory, 'managed-settings.d')).sort())
