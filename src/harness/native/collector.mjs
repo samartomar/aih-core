@@ -138,7 +138,10 @@ export function createClaudeCollector({ sessionId = null, expected, clientOwned 
             if (state.violation || !isRecord(record)) { increment(stats, 'ignored'); continue; }
             // Keep only attribution and identity flags for timing diagnostics across all event buckets.
             // Binding is deferred until the client's init record supplies the native session ID.
+            const account = attrs.get('user.account_uuid');
             state.identityEvents.push({ tag: attribution(attrs.get('session.id')),
+              ...(clientOwned && expected.accountUuid === undefined && UUID.test(account ?? '')
+                ? { accountTag: attribution(`account:${account}`) } : {}),
               conflict: (attrs.has('user.account_uuid') && (clientOwned && expected.accountUuid === undefined
                 ? !UUID.test(attrs.get('user.account_uuid') ?? '') : attrs.get('user.account_uuid') !== expected.accountUuid)) ||
                 (clientOwned && expected.email !== undefined && attrs.has('user.email') && attrs.get('user.email') !== expected.email) ||
@@ -179,11 +182,16 @@ export function createClaudeCollector({ sessionId = null, expected, clientOwned 
     if (closedIdentityTiming) return closedIdentityTiming;
     const identityByEvent = { accountPresent: 0, accountMatches: 0, organizationPresent: 0, organizationMatches: 0 };
     let firstMatchingEventIndex = null, sessionEvents = 0, conflict = false;
+    let accountTag;
     const boundTag = attribution(boundSession);
     for (const event of state.identityEvents) {
       if (boundTag === null || event.tag !== boundTag) continue;
       sessionEvents += 1;
       conflict ||= event.conflict;
+      if (event.accountTag) {
+        conflict ||= accountTag !== undefined && accountTag !== event.accountTag;
+        accountTag ??= event.accountTag;
+      }
       for (const key of Object.keys(identityByEvent)) if (event[key]) increment(identityByEvent, key);
       if (firstMatchingEventIndex === null && event.accountMatches && event.organizationMatches)
         firstMatchingEventIndex = Math.min(1000000, sessionEvents);

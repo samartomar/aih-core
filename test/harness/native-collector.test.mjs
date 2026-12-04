@@ -73,6 +73,26 @@ test('client-owned sign-in requires same-session account, organization and model
   }
 });
 
+test('email-anchored client-owned sign-in refuses an account conflict on any bound event', async t => {
+  const otherAccount = '33333333-3333-4333-8333-333333333333';
+  const expectedModel = 'claude-opus-5-5';
+  const success = event();
+  success.attributes = [...success.attributes.filter(value => value.key !== 'model'), attr('model', expectedModel)];
+  for (const [records, reason] of [
+    [[success, event({ name: 'api_error', account: otherAccount })], 'identity-conflict'],
+    [[event({ name: 'api_error', account: otherAccount }), success], 'identity-conflict'],
+    [[event({ name: 'api_error', account: otherAccount, session: OTHER }), success], 'observed'],
+  ]) {
+    const c = make({ clientOwned: true, expected: { email: EMAIL, organizationId: ORG }, expectedModel });
+    await c.start(); t.after(() => c.cancel());
+    await post(c, { payload: body(...records) });
+    const result = await c.drain({ ...times(), timeoutMs: 0 });
+    assert.equal(result.reason, reason);
+    assert.equal(result.accountUuid, reason === 'observed' ? ACCOUNT : undefined);
+    assert.doesNotMatch(JSON.stringify(result.stats), new RegExp(otherAccount));
+  }
+});
+
 test('matching identities without api_request never authenticate and absence does not bypass the time window', async t => {
   for (const record of [event({ name: 'user_prompt' }), event({ at: Date.now() - 60000 })]) {
     const c = make(); await c.start(); t.after(() => c.cancel());
