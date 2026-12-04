@@ -36,11 +36,14 @@ test('verify-client help describes explicit bounded native verification', () => 
   assert.match(output.stdout, /--max-turns/);
   assert.match(output.stdout, /--max-estimated-cost-usd/);
   assert.match(output.stdout, /--model <claude-model-id>/);
+  assert.match(output.stdout, /--signed-in-profile <absolute-path>/);
   assert.match(output.stdout, /Start a fresh Claude sign-in on the machine or guest running the check\./);
   assert.match(output.stdout, /claude auth login with CLAUDE_CONFIG_DIR set to the sign-in directory/);
-  const example = output.stdout.split(/\r?\n/).find(line => line.includes('aih verify-client claude-code --candidate-smoke'));
-  assert.match(example, /--host-bindings verification-bindings\.json/);
-  assert.match(example, /--max-turns .*--max-estimated-cost-usd /);
+  const examples = output.stdout.split(/\r?\n/).filter(line => line.includes('aih verify-client claude-code --candidate-smoke'));
+  assert.equal(examples.length, 2);
+  assert.ok(examples.some(line => /--host-bindings verification-bindings\.json/.test(line)));
+  assert.ok(examples.some(line => /--signed-in-profile .* --model /.test(line)));
+  for (const example of examples) assert.match(example, /--max-turns .*--max-estimated-cost-usd /);
 });
 test('native CLI rejects duplicate, unknown and effect flags with full safe results', () => {
   const root = mkdtempSync(join(tmpdir(), 'aih-native-cli-'));
